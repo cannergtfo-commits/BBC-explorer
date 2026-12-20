@@ -37,11 +37,31 @@ const when = (ts) => new Date(ts * 1000).toLocaleString();
 function hue(s) { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return h % 360; }
 const color = (addr) => `hsl(${hue(addr || "none")} 55% 52%)`;
 
+const TOKEN_ID = /^(?:[0-9a-f]{64}|[a-z]{3,4}1[02-9ac-hj-np-z]{38,90})$/;
+const ITEM_ID = /^\d{1,20}$/;
 function link(kind, ref, text, cls) {
   const ok = (kind === "block" && (HEIGHT.test(ref) || HEX64.test(ref))) ||
-             (kind === "tx" && HEX64.test(ref)) || (kind === "address" && ADDR.test(ref));
+             (kind === "tx" && HEX64.test(ref)) || (kind === "address" && ADDR.test(ref)) ||
+             (kind === "token" && TOKEN_ID.test(ref)) || (kind === "nft" && TOKEN_ID.test(ref));
   if (!ok) return el("span", { class: cls }, text ?? ref);
   return el("a", { href: `#/${kind}/${ref}`, class: cls }, text ?? ref);
+}
+function nftItemLink(coll, item, text) {
+  if (!TOKEN_ID.test(coll) || !ITEM_ID.test(String(item))) return el("span", null, text ?? item);
+  return el("a", { href: `#/nft/${coll}/${item}` }, text ?? String(item));
+}
+function filterForm(placeholder, value, onsubmit) {
+  const input = el("input", { type: "search", placeholder, value: value || "", autocomplete: "off", spellcheck: "false" });
+  const form = el("form", { class: "filter" }, input, el("button", { type: "submit" }, "Filter"));
+  form.addEventListener("submit", (e) => { e.preventDefault(); onsubmit(input.value.trim()); });
+  return form;
+}
+function setNav(id) {
+  for (const n of ["home", "holders", "tokens", "nfts", "miners"]) {
+    const a = $("#nav-" + n);
+    if (a) a.removeAttribute("aria-current");
+  }
+  if (id) $("#nav-" + id)?.setAttribute("aria-current", "page");
 }
 const addrLink = (a, full) => (a ? link("address", a, full ? a : short(a, 12, 6), "mono") : el("span", { class: "muted" }, "–"));
 const minerDot = (a) => el("span", { class: "dot", style: `background:${color(a)}` });
@@ -104,7 +124,8 @@ async function home() {
     ["Avg block time", s.avg_block_time ? s.avg_block_time.toFixed(1) + " s" : "–"],
     ["Block reward", s.current_reward ? Number(s.current_reward).toFixed(4) + " BBC" : "–"],
     ["Mined supply", s.supply ? Number(s.supply).toLocaleString("en-US", { maximumFractionDigits: 2 }) + " BBC" : "–"],
-    ["Miners (24 h)", fmtInt(s.miners_24h)]];
+    ["Miners (24 h)", fmtInt(s.miners_24h)], ["Holders", fmtInt(s.holder_count)],
+    ["Tokens", fmtInt(s.token_count)], ["NFT collections", fmtInt(s.nft_collections)]];
   out.push(el("dl", { class: "stats" }, st.map(([k, v]) => el("div", null, el("dt", null, k), el("dd", { class: "num" }, v)))));
 
   const rows = bl.blocks.map((b) => el("tr", null,
@@ -194,17 +215,33 @@ async function txPage(id) {
     ["Fee to miner pool", t.fee_to_miner_pool ? t.fee_to_miner_pool + " BBC" : null],
     ["Fee to vault", t.fee_to_vault ? t.fee_to_vault + " BBC" : null], ["Tip to miner", t.tip ? t.tip + " BBC" : null],
     ["Contract created", t.contract_address ? addrLink(t.contract_address, true) : null],
-    ["Contract call", t.info && t.info.entry ? el("span", { class: "mono" }, t.info.entry) : null]]));
+    ["Contract call", t.info && t.info.entry ? el("span", { class: "mono" }, t.info.entry) : null],
+    ["Native module", t.info && t.info.module != null ? String(t.info.module) : null],
+    ["Native method", t.info && t.info.native && t.info.native.method_name ? t.info.native.method_name : null],
+    ["Token id", t.info && t.info.native && t.info.native.id ? link("token", t.info.native.id, t.info.native.id, "mono") : null],
+    ["Collection", t.info && t.info.native && t.info.native.collection ? link("nft", t.info.native.collection, t.info.native.collection, "mono") : null]]));
 }
 
 // ---------------------------------------------------------------- address
 async function addressPage(a, page = 0) {
   const d = await api(`address/${encodeURIComponent(a)}?page=${page}`);
   if (!d) return notFound("Address not found.");
+  const tokRows = (d.token_holdings || []).map((h) => el("tr", null,
+    el("td", null, link("token", h.id, h.symbol || short(h.id, 10, 6))),
+    el("td", null, h.name || "–"), el("td", null, h.kind),
+    el("td", { class: "r num" }, h.balance)));
+  const nftRows = (d.nft_holdings || []).map((h) => el("tr", null,
+    el("td", null, link("nft", h.collection, h.name || short(h.collection, 10, 6))),
+    el("td", null, nftItemLink(h.collection, h.item_id, h.item_id)),
+    el("td", { class: "r num" }, h.amount)));
   const tok = await api(`address/${encodeURIComponent(a)}/tokens`).catch(() => null);
-  const holdings = tok && tok.items && tok.items.length ? table(["Asset", "Kind", "Symbol", "Amount"], tok.items.map((h) => el("tr", null,
+  const live = tok && tok.items && tok.items.length ? table(["Asset", "Kind", "Symbol", "Amount (base units)"], tok.items.map((h) => el("tr", null,
     el("td", { class: "mono" }, short(h.asset, 10, 6)), el("td", null, h.module === 1 ? "Token" : "NFT / item"),
-    el("td", null, String(h.symbol)), el("td", { class: "num" }, String(h.amount))))) : el("p", { class: "muted" }, "No tokens or NFTs.");
+    el("td", null, String(h.symbol)), el("td", { class: "num" }, String(h.amount))))) : null;
+  const holdings = tokRows.length ? table(["Token", "Name", "Kind", "Balance"], tokRows, [3])
+    : el("p", { class: "muted" }, "No indexed token holdings.");
+  const nfts = nftRows.length ? table(["Collection", "Item", "Amount"], nftRows, [2])
+    : el("p", { class: "muted" }, "No indexed NFT holdings.");
   const mined = d.recent_mined.length ? table(["Block", "Age", "Reward (BBC)"], d.recent_mined.map((m) => el("tr", null,
     el("td", null, link("block", String(m.height), fmtInt(m.height))), el("td", { class: "muted" }, ago(m.timestamp)),
     el("td", { class: "r num" }, t8(m.amount)))), [2]) : null;
@@ -215,11 +252,16 @@ async function addressPage(a, page = 0) {
   view.replaceChildren(el("h1", null, d.is_contract ? "Contract" : "Address"), kv([
     ["Address", el("span", { class: "mono" }, d.address)], ["Balance", d.balance + " BBC"],
     ["Spendable", d.spendable + " BBC"], ["Immature (locked)", d.locked + " BBC"], ["Nonce", String(d.nonce)],
+    ["Holder rank", d.holder_rank == null ? "–" : fmtInt(d.holder_rank) + " of " + fmtInt(d.holder_count)],
+    ["Indexed balance", (d.indexed_balance || "0") + " BBC"],
+    ["Share of indexed holdings", d.share == null ? null : (d.share * 100).toFixed(4) + "%"],
     ["Blocks mined", el("span", null, fmtInt(d.blocks_mined || 0),
       d.last_mined != null ? [", last at ", link("block", String(d.last_mined), fmtInt(d.last_mined))] : null)],
     ["Code hash", d.code_hash ? el("span", { class: "mono" }, d.code_hash) : null]]),
     ...(mined ? [el("h2", null, "Recently mined"), mined] : []),
-    el("h2", null, "Tokens and NFTs"), holdings, el("h2", null, "Transactions"), txs,
+    el("h2", null, "Tokens"), holdings, el("h2", null, "NFTs"), nfts,
+    ...(live ? [el("h2", null, "Live node holdings"), live] : []),
+    el("h2", null, "Transactions"), txs,
     el("div", { class: "pager" }, page > 0 ? el("a", { href: `#/address/${d.address}/${page - 1}` }, "Newer") : null,
       d.more_txs ? el("a", { href: `#/address/${d.address}/${page + 1}` }, "Older") : null));
 }
@@ -227,13 +269,153 @@ async function addressPage(a, page = 0) {
 function notFound(msg) { view.replaceChildren(el("h1", null, "Not found"), el("p", null, msg), el("a", { href: "#/" }, "Back to the chain")); }
 
 // ---------------------------------------------------------------- router
+async function holdersPage(page = 0, q = "") {
+  const d = await api("holders?page=" + page + "&limit=50" + (q ? "&q=" + encodeURIComponent(q) : ""));
+  const rows = (d.holders || []).map((h) => el("tr", null,
+    el("td", { class: "num" }, fmtInt(h.rank)),
+    el("td", null, minerDot(h.address), addrLink(h.address, false)),
+    el("td", { class: "r num" }, t8(h.balance)),
+    el("td", { class: "r num" }, (h.share * 100).toFixed(4) + "%")));
+  view.replaceChildren(el("h1", null, "Holders"),
+    el("p", { class: "muted" }, fmtInt(d.holder_count) + " addresses with a native BBC balance, ranked by indexed holdings. Share is of indexed holdings."),
+    filterForm("Address", q, (v) => holdersPage(0, v)),
+    rows.length ? table(["Rank", "Address", "Balance (BBC)", "Share of supply"], rows, [2, 3])
+      : el("p", { class: "muted" }, "No holders indexed yet."),
+    el("div", { class: "pager" },
+      page > 0 ? el("a", { href: "#/holders/" + (page - 1) + (q ? "/" + encodeURIComponent(q) : "") }, "Previous") : null,
+      d.more ? el("a", { href: "#/holders/" + (page + 1) + (q ? "/" + encodeURIComponent(q) : "") }, "Next") : null));
+}
+
+async function tokensPage(page = 0, q = "") {
+  const d = await api("tokens?page=" + page + "&limit=50" + (q ? "&q=" + encodeURIComponent(q) : ""));
+  const rows = (d.tokens || []).map((t) => el("tr", null,
+    el("td", null, link("token", t.id, t.symbol || short(t.id, 10, 6))),
+    el("td", null, t.name || "–"), el("td", null, t.kind),
+    el("td", null, addrLink(t.creator)),
+    el("td", { class: "r num" }, t.total_supply),
+    el("td", { class: "r num" }, fmtInt(t.holders))));
+  view.replaceChildren(el("h1", null, "Tokens"),
+    el("p", { class: "muted" }, fmtInt(d.count) + " native module-1 tokens and contract tokens, keyed by id."),
+    filterForm("Id, creator, name or symbol", q, (v) => tokensPage(0, v)),
+    rows.length ? table(["Token", "Name", "Kind", "Creator", "Supply", "Holders"], rows, [4, 5])
+      : el("p", { class: "muted" }, "No tokens indexed yet."),
+    el("div", { class: "pager" },
+      page > 0 ? el("a", { href: "#/tokens/" + (page - 1) }, "Previous") : null,
+      d.more ? el("a", { href: "#/tokens/" + (page + 1) }, "Next") : null));
+}
+
+async function tokenPage(id, page = 0) {
+  const [t, hs, xf] = await Promise.all([
+    api("token/" + encodeURIComponent(id)),
+    api("token/" + encodeURIComponent(id) + "/holders?page=" + page),
+    api("token/" + encodeURIComponent(id) + "/transfers?page=" + page)]);
+  if (!t) return notFound("Token not found (it may not be indexed yet).");
+  const hrows = ((hs && hs.holders) || []).map((h) => el("tr", null,
+    el("td", { class: "num" }, fmtInt(h.rank)), el("td", null, addrLink(h.address)),
+    el("td", { class: "r num" }, h.balance), el("td", { class: "r num" }, (h.share * 100).toFixed(2) + "%")));
+  const xrows = ((xf && xf.transfers) || []).map((x) => el("tr", null,
+    el("td", null, link("tx", x.txid, short(x.txid, 10, 6), "mono")),
+    el("td", null, link("block", String(x.height), fmtInt(x.height))),
+    el("td", null, x.kind), el("td", null, x.from ? addrLink(x.from) : el("span", { class: "muted" }, "mint")),
+    el("td", null, x.to ? addrLink(x.to) : el("span", { class: "muted" }, "burn")),
+    el("td", { class: "r num" }, x.amount)));
+  view.replaceChildren(el("h1", null, t.symbol || "Token"), kv([
+    ["Id", el("span", { class: "mono" }, t.id)], ["Name", t.name || "–"], ["Kind", t.kind],
+    ["Decimals", String(t.decimals)], ["Creator", t.creator ? addrLink(t.creator, true) : null],
+    ["Total supply", t.total_supply], ["Max supply", t.max_supply],
+    ["Holders", fmtInt(t.holders)],
+    ["Created", t.created_height == null ? null : link("block", String(t.created_height), fmtInt(t.created_height))],
+    ["Creation tx", t.created_txid ? link("tx", t.created_txid, t.created_txid, "mono") : null]]),
+    el("h2", null, "Holders"),
+    hrows.length ? table(["Rank", "Address", "Balance", "Share"], hrows, [2, 3]) : el("p", { class: "muted" }, "No holders."),
+    el("h2", null, "Transfers"),
+    xrows.length ? table(["Transaction", "Block", "Kind", "From", "To", "Amount"], xrows, [5]) : el("p", { class: "muted" }, "No transfers."),
+    el("div", { class: "pager" },
+      page > 0 ? el("a", { href: "#/token/" + t.id + "/" + (page - 1) }, "Newer") : null,
+      (hs && hs.more) || (xf && xf.more) ? el("a", { href: "#/token/" + t.id + "/" + (page + 1) }, "Older") : null));
+}
+
+async function nftsPage(page = 0, q = "") {
+  const d = await api("nfts?page=" + page + "&limit=50" + (q ? "&q=" + encodeURIComponent(q) : ""));
+  const rows = (d.collections || []).map((c) => el("tr", null,
+    el("td", null, link("nft", c.id, c.name || short(c.id, 10, 6))),
+    el("td", null, c.kind), el("td", null, addrLink(c.creator)),
+    el("td", { class: "r num" }, fmtInt(c.items)),
+    el("td", null, [c.semi_fungible ? "semi-fungible" : "unique", c.soulbound ? "soulbound" : null].filter(Boolean).join(", "))));
+  view.replaceChildren(el("h1", null, "NFT collections"),
+    el("p", { class: "muted" }, fmtInt(d.count) + " native module-2 collections and contract collections, keyed by id."),
+    filterForm("Id, creator or name", q, (v) => nftsPage(0, v)),
+    rows.length ? table(["Collection", "Kind", "Creator", "Items", "Flags"], rows, [3])
+      : el("p", { class: "muted" }, "No collections indexed yet."),
+    el("div", { class: "pager" },
+      page > 0 ? el("a", { href: "#/nfts/" + (page - 1) }, "Previous") : null,
+      d.more ? el("a", { href: "#/nfts/" + (page + 1) }, "Next") : null));
+}
+
+async function nftCollectionPage(id, page = 0) {
+  const d = await api("nft/" + encodeURIComponent(id) + "?page=" + page);
+  if (!d) return notFound("Collection not found (it may not be indexed yet).");
+  const items = (d.item_list || []).map((it) => el("tr", null,
+    el("td", null, nftItemLink(d.id, it.item_id, it.item_id)),
+    el("td", { class: "r num" }, it.supply),
+    el("td", null, it.owner ? addrLink(it.owner) : el("span", { class: "muted" }, "–")),
+    el("td", { class: "mono" }, it.metadata || "–"),
+    el("td", null, it.frozen ? "frozen" : "")));
+  view.replaceChildren(el("h1", null, d.name || "Collection"), kv([
+    ["Id", el("span", { class: "mono" }, d.id)], ["Kind", d.kind],
+    ["Creator", d.creator ? addrLink(d.creator, true) : null],
+    ["Items", fmtInt(d.item_count)], ["Flags", [d.semi_fungible ? "semi-fungible" : "unique", d.soulbound ? "soulbound" : "transferable"].join(", ")],
+    ["Royalty (signalled)", d.royalty_bps == null ? null : d.royalty_bps + " bps"],
+    ["Created", d.created_height == null ? null : link("block", String(d.created_height), fmtInt(d.created_height))]]),
+    el("h2", null, "Items"),
+    items.length ? table(["Item", "Supply", "Owner", "Metadata", ""], items, [1]) : el("p", { class: "muted" }, "No items."),
+    el("div", { class: "pager" },
+      page > 0 ? el("a", { href: "#/nft/" + d.id + "/p/" + (page - 1) }, "Previous") : null,
+      d.more ? el("a", { href: "#/nft/" + d.id + "/p/" + (page + 1) }, "Next") : null));
+}
+
+async function nftItemPage(coll, item, page = 0) {
+  const d = await api("nft/" + encodeURIComponent(coll) + "/" + encodeURIComponent(item) + "?page=" + page);
+  if (!d) return notFound("Item not found (it may not be indexed yet).");
+  const holds = (d.holders || []).map((h) => el("tr", null,
+    el("td", null, addrLink(h.address, true)), el("td", { class: "r num" }, h.amount)));
+  const xrows = (d.transfers || []).map((x) => el("tr", null,
+    el("td", null, link("tx", x.txid, short(x.txid, 10, 6), "mono")),
+    el("td", null, link("block", String(x.height), fmtInt(x.height))),
+    el("td", null, x.kind),
+    el("td", null, x.from ? addrLink(x.from) : el("span", { class: "muted" }, "mint")),
+    el("td", null, x.to ? addrLink(x.to) : el("span", { class: "muted" }, "burn")),
+    el("td", { class: "r num" }, x.amount)));
+  view.replaceChildren(el("h1", null, "Item ", d.item.item_id), kv([
+    ["Collection", link("nft", d.collection.id, d.collection.name || d.collection.id)],
+    ["Collection id", el("span", { class: "mono" }, d.collection.id)],
+    ["Supply", d.item.supply], ["Owner", d.item.owner ? addrLink(d.item.owner, true) : "–"],
+    ["Metadata", el("span", { class: "mono" }, d.item.metadata || "–")],
+    ["Frozen", d.item.frozen ? "yes" : "no"],
+    ["Created", d.item.created_height == null ? null : link("block", String(d.item.created_height), fmtInt(d.item.created_height))]]),
+    el("h2", null, "Holders"),
+    holds.length ? table(["Address", "Amount"], holds, [1]) : el("p", { class: "muted" }, "No holders."),
+    el("h2", null, "Transfers"),
+    xrows.length ? table(["Transaction", "Block", "Kind", "From", "To", "Amount"], xrows, [5]) : el("p", { class: "muted" }, "No transfers."),
+    el("div", { class: "pager" },
+      page > 0 ? el("a", { href: `#/nft/${coll}/${item}/${page - 1}` }, "Newer") : null,
+      d.more ? el("a", { href: `#/nft/${coll}/${item}/${page + 1}` }, "Older") : null));
+}
+
 async function route(refresh) {
   clearTimeout(timer);
   const p = location.hash.replace(/^#\/?/, "").split("/");
-  $("#nav-home").removeAttribute("aria-current"); $("#nav-miners").removeAttribute("aria-current");
+  setNav(null);
   try {
-    if (!p[0]) { $("#nav-home").setAttribute("aria-current", "page"); await home(); }
-    else if (p[0] === "miners") { $("#nav-miners").setAttribute("aria-current", "page"); await miners(); }
+    if (!p[0]) { setNav("home"); await home(); }
+    else if (p[0] === "miners") { setNav("miners"); await miners(); }
+    else if (p[0] === "holders") { setNav("holders"); await holdersPage(Number(p[1]) || 0, decodeURIComponent(p[2] || "")); }
+    else if (p[0] === "tokens") { setNav("tokens"); await tokensPage(Number(p[1]) || 0, decodeURIComponent(p[2] || "")); }
+    else if (p[0] === "token" && TOKEN_ID.test(p[1] || "")) { setNav("tokens"); await tokenPage(p[1], Number(p[2]) || 0); }
+    else if (p[0] === "nfts") { setNav("nfts"); await nftsPage(Number(p[1]) || 0, decodeURIComponent(p[2] || "")); }
+    else if (p[0] === "nft" && TOKEN_ID.test(p[1] || "") && p[2] === "p") { setNav("nfts"); await nftCollectionPage(p[1], Number(p[3]) || 0); }
+    else if (p[0] === "nft" && TOKEN_ID.test(p[1] || "") && ITEM_ID.test(p[2] || "")) { setNav("nfts"); await nftItemPage(p[1], p[2], Number(p[3]) || 0); }
+    else if (p[0] === "nft" && TOKEN_ID.test(p[1] || "")) { setNav("nfts"); await nftCollectionPage(p[1], 0); }
     else if (p[0] === "blocks" && HEIGHT.test(p[1] || "")) await blocksPage(p[1]);
     else if (p[0] === "block" && (HEIGHT.test(p[1]) || HEX64.test(p[1]))) await blockPage(p[1]);
     else if (p[0] === "tx" && HEX64.test(p[1])) await txPage(p[1]);
@@ -253,7 +435,7 @@ $("#search").addEventListener("submit", async (e) => {
   try {
     const r = await api("search?q=" + encodeURIComponent(q));
     if (r) { location.hash = `#/${r.type}/${r.ref}`; $("#q").value = ""; }
-    else notFound(`Nothing found for “${q}”. Try a block height, a 64-character hash, or a bbc1… address.`);
+    else notFound(`Nothing found for “${q}”. Try a block height, a 64-character hash, a bbc1… address, or a token/collection id.`);
   } catch { notFound("Search is unavailable right now."); }
 });
 addEventListener("hashchange", () => route(false));
