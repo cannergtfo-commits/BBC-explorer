@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BBC Explorer</title>
+<meta name="color-scheme" content="light dark">
+<style>
+:root{
+  --bg:#f1f3f7; --panel:#fff; --ink:#152038; --muted:#5b6678; --rule:#d9dee8;
+  --accent:#4b49e0; --accent-ink:#fff; --bad:#e2504f; --good:#12856f; --wash:#e8ebf2;
+  --sans:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,"Cascadia Mono",Consolas,"SF Mono",Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#0d1322; --panel:#141b2e; --ink:#e4e9f4; --muted:#93a0b8; --rule:#26304a;
+  --accent:#8b8af5; --accent-ink:#0d1322; --bad:#ff7a78; --good:#4cc6ad; --wash:#1b2440;}}
+*{box-sizing:border-box}
+html{scroll-padding-top:5rem}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 var(--sans);-webkit-font-smoothing:antialiased}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:3px}
+.mono{font-family:var(--mono);font-size:.88em;word-break:break-all}
+.muted{color:var(--muted)}
+.num{font-variant-numeric:tabular-nums}
+
+header.bar{position:sticky;top:0;z-index:5;background:var(--panel);border-bottom:1px solid var(--rule)}
+.bar-in{max-width:1100px;margin:0 auto;padding:.7rem 1.25rem;display:flex;gap:1.25rem;align-items:center}
+.brand{font-weight:700;letter-spacing:-.01em;font-size:1.05rem;color:var(--ink);white-space:nowrap}
+.brand:hover{text-decoration:none}
+.brand b{color:var(--accent)}
+nav{display:flex;gap:1rem}
+nav a{color:var(--muted);font-weight:500}
+nav a[aria-current=page]{color:var(--ink)}
+form.search{flex:1;display:flex;min-width:0}
+form.search input{flex:1;min-width:0;font:inherit;padding:.45rem .75rem;border:1px solid var(--rule);
+  background:var(--bg);color:var(--ink);border-radius:6px 0 0 6px}
+form.search button{font:inherit;font-weight:600;padding:.45rem .9rem;border:0;background:var(--accent);
+  color:var(--accent-ink);border-radius:0 6px 6px 0;cursor:pointer}
+.chip{font-size:.8rem;padding:.2rem .6rem;border-radius:99px;background:var(--wash);color:var(--muted);white-space:nowrap}
+.chip.ok::before,.chip.bad::before{content:"";display:inline-block;width:.5rem;height:.5rem;border-radius:50%;margin-right:.4rem;background:var(--good)}
+.chip.bad::before{background:var(--bad)}
+
+main{max-width:1100px;margin:0 auto;padding:1.5rem 1.25rem 4rem}
+h1{font-size:1.5rem;letter-spacing:-.02em;margin:.2rem 0 1rem}
+h2{font-size:1.05rem;margin:2rem 0 .6rem}
+.notice{background:var(--wash);border-left:3px solid var(--bad);padding:.6rem .9rem;margin-bottom:1rem;border-radius:0 6px 6px 0}
+
+/* ribbon: the one memorable element */
+.ribbon-wrap{background:var(--panel);border:1px solid var(--rule);border-radius:8px;padding:1rem 1rem .8rem}
+.ribbon{display:flex;gap:2px;height:64px;overflow:hidden}
+.ribbon a{display:block;min-width:5px;border-radius:2px;opacity:.92;position:relative}
+.ribbon a:hover{opacity:1;outline:2px solid var(--ink);outline-offset:1px}
+.ribbon a.slow::after{content:"";position:absolute;left:0;right:0;bottom:0;height:4px;background:var(--bad);border-radius:0 0 2px 2px}
+.ribbon-cap{display:flex;justify-content:space-between;gap:1rem;color:var(--muted);font-size:.82rem;margin-top:.6rem;flex-wrap:wrap}
+
+dl.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:1.1rem 1.2rem;margin:1.4rem 0 0}
+dl.stats div{border-top:2px solid var(--ink);padding-top:.4rem}
+dl.stats dt{color:var(--muted);font-size:.82rem}
+dl.stats dd{margin:0;font-size:1.3rem;font-weight:650;letter-spacing:-.01em}
+
+.cols{display:grid;grid-template-columns:3fr 2fr;gap:2rem}
+@media(max-width:600px){.ribbon{gap:1px}.ribbon a{min-width:2px}}
+@media(max-width:860px){.cols{grid-template-columns:1fr}.bar-in{flex-wrap:wrap}nav{order:3}form.search{order:4;flex-basis:100%}}
+.tablewrap{overflow-x:auto;background:var(--panel);border:1px solid var(--rule);border-radius:8px}
+table{width:100%;border-collapse:collapse}
+th{font-weight:600;font-size:.82rem;color:var(--muted);text-align:left;padding:.55rem .8rem;border-bottom:1px solid var(--rule);white-space:nowrap}
+td{padding:.5rem .8rem;border-bottom:1px solid var(--rule);vertical-align:top}
+tr:last-child td{border-bottom:0}
+td.r,th.r{text-align:right}
+.dot{display:inline-block;width:.65rem;height:.65rem;border-radius:2px;margin-right:.45rem;vertical-align:-1px}
+.bar-share{display:block;height:4px;background:var(--wash);border-radius:2px;margin-top:.3rem}
+.bar-share i{display:block;height:100%;border-radius:2px}
+
+dl.kv{display:grid;grid-template-columns:max-content 1fr;gap:.45rem 1.5rem;background:var(--panel);
+  border:1px solid var(--rule);border-radius:8px;padding:1rem 1.1rem;margin:0}
+dl.kv dt{color:var(--muted)} dl.kv dd{margin:0;min-width:0}
+@media(max-width:600px){dl.kv{grid-template-columns:1fr;gap:.1rem}dl.kv dt{margin-top:.5rem}}
+.status-success{color:var(--good);font-weight:600}.status-failed{color:var(--bad);font-weight:600}
+.pager{display:flex;gap:1rem;margin-top:.8rem}
+button.link{font:inherit;color:var(--accent);background:none;border:0;padding:0;cursor:pointer}
+footer{max-width:1100px;margin:0 auto;padding:0 1.25rem 2rem;color:var(--muted);font-size:.82rem}
+@media(prefers-reduced-motion:no-preference){.ribbon a{transition:opacity .15s}}
+</style>
+</head>
+<body>
+<header class="bar"><div class="bar-in">
+  <a class="brand" href="#/">BBC <b>Explorer</b></a>
+  <nav aria-label="Main"><a href="#/" id="nav-home">Chain</a><a href="#/miners" id="nav-miners">Miners</a></nav>
+  <form class="search" id="search" role="search">
+    <input id="q" type="search" placeholder="Block height or hash, transaction id, address" aria-label="Search" autocomplete="off" spellcheck="false">
+    <button type="submit">Search</button>
+  </form>
+  <span class="chip" id="chip">connecting</span>
+</div></header>
+<main id="view" aria-live="polite"></main>
+<footer id="foot">Read-only view of chain data. Beta software; amounts are display values, not financial advice.</footer>
+<script src="/app.js"></script>
+</body>
+</html>

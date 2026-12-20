@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Runtime data (SQLite index)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*-wal
+*-shm
+explorer-data/
+
+# PyInstaller builds
+build/
+dist/
+*.spec
+
+# Logs and local config / secrets
+*.log
+.env
+*.toml
+
+# OS / editor
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
