@@ -50,12 +50,19 @@ catches up. The node's default limit is 20 requests/s per client; keep `--rps` b
 ## What it does
 
 - Home: block ribbon (width = seconds since previous block, colour = miner), hashrate from
-  difficulty, supply from the emission schedule, latest blocks, top miners.
-- Block, transaction (decoded sender, recipient, amount, fees split), address (balance,
-  locked/immature, tokens, history, blocks mined) and miners pages; search by height, hash,
-  txid or address.
+  difficulty, supply from the emission schedule, latest blocks, top miners, holder/token/NFT counts.
+- Holders: native BBC rich list with rank, indexed balance and share of mined supply.
+- Tokens: native module-1 tokens (CREATE/MINT/BURN/TRANSFER/…) plus contract `Transfer`
+  events, with holder lists and transfer history. Token and collection pages are keyed by id.
+- NFTs: native module-2 collections, items and ownership, plus contract `NftTransfer` events.
+- Block, transaction (decoded sender, recipient, amount, fees split, native method), address
+  (balance, holder rank, indexed token/NFT holdings, history, blocks mined) and miners pages;
+  search by height, hash, txid, address, token id or collection id.
 - Reorgs: blocks are stored by hash; if the node's chain differs from the stored tip, the
-  explorer rolls back to the fork point and re-indexes. The home page shows a notice.
+  explorer rolls back to the fork point and re-indexes, including holder, token and NFT state.
+  The home page shows a notice.
+- Upgrades: an existing `explorer.db` is migrated in place. Holder balances are rebuilt from
+  stored blocks; token and NFT tables are backfilled from the node without dropping history.
 
 ## Read-only and safe to expose
 
@@ -73,8 +80,13 @@ catches up. The node's default limit is 20 requests/s per client; keep `--rps` b
 ## Limits to know about
 
 - Address history covers Transfer senders and recipients, contract creations and the
-  sender of every transaction. Native-module (token/NFT) transfers show the sender only,
-  because their arguments are not decoded yet.
+  sender of every transaction. Native token/NFT calls are decoded (module 1 and 2) so
+  recipients and asset ids show on the token, NFT and address pages.
+- Indexed BBC holder balances follow coinbase payouts, fees, native transfers and
+  successful contract-call value. Live `bbc_getAccount` remains the source of truth on
+  the address page if a storage-deposit delta is not present on the receipt.
+- `bbc_getLogs` is used only when a receipt cannot serve events, and never spans more
+  than 1000 blocks.
 - The decoder follows docs/ENCODING.md. If a future release changes the encoding, update
   `decode_tx` (undecodable transactions are still listed, just without sender/recipient).
 - Difficulty/hashrate are estimates: 2^256 / (target + 1) hashes per block over the average
@@ -85,3 +97,4 @@ catches up. The node's default limit is 20 requests/s per client; keep `--rps` b
     python tools/mock_node.py 18645
     python explorer.py --node http://127.0.0.1:18645 --db test.db --port 8080
     curl localhost:18645/_reorg      # forces a 5-block reorg
+    python -m unittest tests.test_explorer -v
