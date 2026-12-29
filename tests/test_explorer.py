@@ -307,5 +307,77 @@ class MigrationTests(unittest.TestCase):
         tmp.cleanup()
 
 
+class HolderCountTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "holders.db")
+        miner = ex.bech32m_encode("bbc", b"\x01" * 32)
+        self.addrs = [ex.bech32m_encode("bbc", bytes([i]) * 32) for i in range(1, 7)]
+        self.db = ex.open_db(self.path)
+        self.db.execute("INSERT INTO blocks VALUES(1,'aa','00',1,'1',0,1,0,'ff','0',?, '1000','1000','0')",
+                        (miner,))
+        # The derived index disagrees with the node's actual balances.
+        self.db.execute("INSERT INTO holders VALUES(?, '9000', 1)", (self.addrs[0],))
+        self.db.execute("INSERT INTO holders VALUES(?, '1000', 1)", (self.addrs[1],))
+        self.db.commit()
+
+        class Node:
+            def call(inner, method, **params):
+                if method == "bbc_getAccount":
+                    row = self.db.execute("SELECT balance FROM real_balance WHERE address=?",
+                                          (params["address"],)).fetchone()
+                    balance = (row["balance"] if row else None) or "0"
+                    return {"balance": balance, "locked": "0", "spendable": balance, "nonce": 0}
+                raise AssertionError(method)
+
+        node = Node()
+        self.api = ex.Api(node, ex.Indexer(node, self.path, 1), self.path)
+
+    def tearDown(self):
+        self.api.db.close()
+        self.db.close()
+        self.tmp.cleanup()
+
+    def assert_counts(self, expected):
+        status = self.api.status()
+        holders = self.api.holders({})
+        self.assertEqual(status["holder_count"], expected)
+        self.assertEqual(holders["holder_count"], expected)
+        for response in (status, holders):
+            self.assertEqual(response["indexed_holder_count"], 2)
+        for addr in self.addrs:
+            detail = self.api.address(addr, {})
+            self.assertEqual(detail["holder_count"], expected)
+            self.assertEqual(detail["indexed_holder_count"], 2)
+        return status, holders
+
+    def test_counts_use_actual_balances(self):
+        a = self.addrs
+        self.db.executemany("INSERT INTO real_balance(address, balance) VALUES(?,?)", [
+            (a[0], "0"), (a[1], "300"), (a[2], "500"), (a[3], "100"),
+            (a[4], None), (a[5], "0")])
+        self.db.commit()
+        status, holders = self.assert_counts(3)
+        self.assertEqual(status["real_holder_count"], 3)
+        self.assertEqual([h["address"] for h in holders["holders"]], [a[2], a[1], a[3]])
+        self.assertEqual(self.api.address(a[1], {})["holder_rank"], 2)
+        self.assertIsNone(self.api.address(a[0], {})["holder_rank"])
+
+    def test_fallback_before_first_balance_refresh(self):
+        self.assert_counts(2)
+        self.db.execute("INSERT INTO real_balance(address, balance) VALUES(?,NULL)", (self.addrs[0],))
+        self.db.execute("INSERT INTO real_balance(address, balance) VALUES(?,NULL)", (self.addrs[1],))
+        self.db.commit()
+        self.assert_counts(2)
+
+    def test_all_actual_balances_zero(self):
+        self.db.executemany("INSERT INTO real_balance(address, balance) VALUES(?, '0')",
+                            [(a,) for a in self.addrs])
+        self.db.commit()
+        status, holders = self.assert_counts(0)
+        self.assertEqual(status["real_holder_count"], 0)
+        self.assertEqual(holders["holders"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

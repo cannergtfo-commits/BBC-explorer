@@ -1721,10 +1721,13 @@ class Api:
             day = db.execute("SELECT COUNT(DISTINCT address) n FROM coinbase WHERE height>?",
                              (tip["height"] - 2880,)).fetchone()
             out["miners_24h"] = day["n"]
-            out["holder_count"] = db.execute("SELECT COUNT(*) n FROM holders").fetchone()["n"]
+            out["indexed_holder_count"] = db.execute("SELECT COUNT(*) n FROM holders").fetchone()["n"]
+            out["holder_count"] = out["indexed_holder_count"]
             try:
                 out["real_holder_count"] = db.execute(
                     "SELECT COUNT(*) n FROM real_balance WHERE balance IS NOT NULL AND balance != '0'").fetchone()["n"]
+                if self._real_ready(db):
+                    out["holder_count"] = out["real_holder_count"]
                 out["tx_index_mismatches"] = s.get("tx_index_mismatches")
             except sqlite3.Error:
                 pass
@@ -1833,6 +1836,7 @@ class Api:
         }
         ih = db.execute("SELECT balance FROM holders WHERE address=?", (addr,)).fetchone()
         out["indexed_balance"] = fmt_bbc(ih["balance"]) if ih else "0"
+        out["indexed_holder_count"] = db.execute("SELECT COUNT(*) n FROM holders").fetchone()["n"]
         real = self._real_ready(db)
         table = "real_balance" if real else "holders"
         h = db.execute(f"SELECT balance FROM {table} WHERE address=?", (addr,)).fetchone()
@@ -1909,7 +1913,9 @@ class Api:
                     (r["balance"], r["balance"], r["balance"])).fetchone()["n"] + 1
             out.append({"rank": rank, "address": r["address"], "balance": fmt_bbc(r["balance"]),
                         "balance_units": r["balance"], "share": int(r["balance"]) / held})
-        res = {"holder_count": count, "page": page, "limit": limit, "holders": out,
+        indexed_count = db.execute("SELECT COUNT(*) n FROM holders").fetchone()["n"]
+        res = {"holder_count": count, "indexed_holder_count": indexed_count,
+               "page": page, "limit": limit, "holders": out,
                "more": (page + 1) * limit < (1 if term and looks_like_address(term) else count),
                "balance_source": "node bbc_getAccount" if real else "indexed"}
         if real:
