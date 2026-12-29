@@ -86,6 +86,12 @@ form.filter input{flex:1;min-width:0;font:inherit;padding:.4rem .7rem;border:1px
 form.filter button{font:inherit;font-weight:600;padding:.4rem .8rem;border:0;background:var(--accent);
   color:var(--accent-ink);border-radius:6px;cursor:pointer}
 footer{max-width:1100px;margin:0 auto;padding:0 1.25rem 2rem;color:var(--muted);font-size:.82rem}
+.foot-links{display:flex;flex-wrap:wrap;gap:.5rem .6rem;align-items:center;padding-top:1rem;border-top:1px solid var(--rule)}
+.foot-title{font-weight:600;color:var(--ink);margin-right:.4rem}
+.foot-links a{display:inline-block;padding:.3rem .7rem;border:1px solid var(--rule);border-radius:99px;background:var(--panel);color:var(--accent)}
+.foot-links a:hover{border-color:var(--accent);text-decoration:none}
+.foot-links a .muted{font-size:.9em;margin-left:.2rem}
+.foot-note{margin:.7rem 0 0}
 @media(prefers-reduced-motion:no-preference){.ribbon a{transition:opacity .15s}}
 </style>
 </head>
@@ -100,7 +106,17 @@ footer{max-width:1100px;margin:0 auto;padding:0 1.25rem 2rem;color:var(--muted);
   <span class="chip" id="chip">connecting</span>
 </div></header>
 <main id="view" aria-live="polite"></main>
-<footer id="foot">Read-only view of chain data. Beta software; amounts are display values, not financial advice.</footer>
+<footer id="foot">
+  <nav class="foot-links" aria-label="Blazar Bot Chain apps">
+    <span class="foot-title">Get started on Blazar Bot Chain</span>
+    <a href="https://blazarforce.net/blazar-apps.html" target="_blank" rel="noopener noreferrer">BBC Miner &amp; Node <span class="muted">v0.1.0-beta.2</span></a>
+    <a href="https://blazarforce.net/blazar-apps.html" target="_blank" rel="noopener noreferrer">Blazar Wallet <span class="muted">v0.1.0-beta</span></a>
+    <a href="https://blazarforce.net/blazar-apps.html" target="_blank" rel="noopener noreferrer">BBC Mining Pool <span class="muted">v0.1.2</span></a>
+    <a href="https://pool.blazarforce.net/" target="_blank" rel="noopener noreferrer">Live pool dashboard</a>
+    <a href="https://blazarforce.net/blazar-apps.html" target="_blank" rel="noopener noreferrer">All Blazar Apps</a>
+  </nav>
+  <p class="foot-note">Downloads are on <a href="https://blazarforce.net/blazar-apps.html" target="_blank" rel="noopener noreferrer">Blazar Apps</a> with published SHA-256 checksums. Read-only view of chain data. Beta software; amounts are display values, not financial advice.</p>
+</footer>
 <script src="/app.js"></script>
 </body>
 </html>

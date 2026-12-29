@@ -277,7 +277,7 @@ async function holdersPage(page = 0, q = "") {
     el("td", { class: "r num" }, t8(h.balance)),
     el("td", { class: "r num" }, (h.share * 100).toFixed(4) + "%")));
   view.replaceChildren(el("h1", null, "Holders"),
-    el("p", { class: "muted" }, fmtInt(d.holder_count) + " addresses with a native BBC balance, ranked by indexed holdings. Share is of indexed holdings."),
+    el("p", { class: "muted" }, fmtInt(d.holder_count) + " addresses with a native BBC balance, ranked by actual on-chain holdings. Share is of the holdings listed."),
     filterForm("Address", q, (v) => holdersPage(0, v)),
     rows.length ? table(["Rank", "Address", "Balance (BBC)", "Share of supply"], rows, [2, 3])
       : el("p", { class: "muted" }, "No holders indexed yet."),
