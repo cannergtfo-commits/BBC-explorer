@@ -94,7 +94,9 @@ For a Linux server with systemd and Caddy, see [deploy/README.md](deploy/README.
   payout batches, re-reads all known addresses about every 60 seconds, and refreshes addresses
   touched by new blocks sooner. Before the first refresh completes, holders fall back to the
   derived index, which follows coinbase payouts, fees, native transfers and successful
-  contract-call value. Live `bbc_getAccount` remains the source of truth on the address page.
+  contract-call value. `/api/status`, `/api/holders` and address responses expose the count
+  as `holder_count`; the previous derived-index count remains available as `indexed_holder_count`.
+  Live `bbc_getAccount` remains the source of truth on the address page.
 - `bbc_getLogs` is used only when a receipt cannot serve events, and never spans more
   than 1000 blocks.
 - The decoder follows docs/ENCODING.md. If a future release changes the encoding, update
