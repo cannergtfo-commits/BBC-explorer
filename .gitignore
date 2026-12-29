@@ -32,3 +32,39 @@ Thumbs.db
 .DS_Store
 .vscode/
 .idea/
+
+# Server-only configuration (commit only sanitized *.example files)
+.env.*
+!.env.example
+*.env
+/deploy/bbc-explorer.service
+/deploy/Caddyfile
+/deploy/*.service
+/deploy/Caddyfile*
+!/deploy/*.example
+*.local
+*.local.*
+config.local.*
+node.toml
+
+# Keys and credentials
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+id_rsa*
+id_ed25519*
+*node_key_seed*
+*payout.key
+credentials*.json
+secrets*.json
+
+# Backups, caches and dependencies
+*.bak
+*.bak-*
+*~
+bbc-explorer-backup*/
+logs/
+.cache/
+node_modules/

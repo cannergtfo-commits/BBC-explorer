@@ -1,0 +1,83 @@
+# Example Caddy configuration for the BBC Explorer.
+# Public HTTPS front end for the BBC Explorer. Caddy obtains/renews Let's Encrypt certs
+# automatically (ports 80 + 443 must be reachable; DNS A record must be DNS-only).
+{
+	# Uncomment to receive ACME expiry notices (optional):
+	# email <ops email>
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 15s
+			idle 60s
+			write 30s
+		}
+	}
+}
+
+explorer.example.org {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		-Server
+	}
+
+	# Optional: separate mobile wallet gateway on 127.0.0.1:8082. Not part of the explorer.
+	# Uncomment this block only if that gateway is installed.
+	# handle /mobile/v1/rpc {
+	# 	@mobilebad not method POST
+	# 	respond @mobilebad 405
+	# 	request_body {
+	# 		max_size 80KB
+	# 	}
+	# 	header Cache-Control "no-store"
+	# 	reverse_proxy 127.0.0.1:8082 {
+	# 		header_up X-Forwarded-For {remote_host}
+	# 		header_up X-Real-IP {remote_host}
+	# 		transport http {
+	# 			dial_timeout 3s
+	# 			response_header_timeout 20s
+	# 		}
+	# 	}
+	# }
+
+	handle {
+		# The explorer serves only GET/HEAD (others get 405 from the app); reject unusual
+		# methods at the edge anyway.
+		@badmethod not method GET HEAD
+		respond @badmethod 405
+
+		# Never expose anything but the explorer UI/API.
+		@hidden path /explorer.db* /.*
+		respond @hidden 404
+
+		request_body {
+			max_size 4KB
+		}
+
+		reverse_proxy 127.0.0.1:8080 {
+			# Overwrite any client-supplied X-Forwarded-For with the real client IP so the
+			# explorer's --trust-proxy per-client rate limit cannot be spoofed.
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 30s
+			}
+		}
+	}
+
+	log {
+		output file /var/log/caddy/explorer.log {
+			roll_size 10MiB
+			roll_keep 2
+			roll_keep_for 48h
+		}
+	}
+}

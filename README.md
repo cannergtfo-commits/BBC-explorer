@@ -51,10 +51,11 @@ catches up. The node's default limit is 20 requests/s per client; keep `--rps` b
 
 - Home: block ribbon (width = seconds since previous block, colour = miner), hashrate from
   difficulty, supply from the emission schedule, latest blocks, top miners, holder/token/NFT counts.
-- Holders: native BBC rich list with rank, indexed balance and share of mined supply.
+- Holders: native BBC rich list ranked by actual on-chain balances from `bbc_getAccount`.
 - Tokens: native module-1 tokens (CREATE/MINT/BURN/TRANSFER/…) plus contract `Transfer`
   events, with holder lists and transfer history. Token and collection pages are keyed by id.
-- NFTs: native module-2 collections, items and ownership, plus contract `NftTransfer` events.
+- NFTs: native module-2 collections, items and ownership, plus contract `NftTransfer` events
+  and the collection, mint, listing, auction and offer events of the NFT launchpad and marketplace.
 - Block, transaction (decoded sender, recipient, amount, fees split, native method), address
   (balance, holder rank, indexed token/NFT holdings, history, blocks mined) and miners pages;
   search by height, hash, txid, address, token id or collection id.
@@ -63,6 +64,12 @@ catches up. The node's default limit is 20 requests/s per client; keep `--rps` b
   The home page shows a notice.
 - Upgrades: an existing `explorer.db` is migrated in place. Holder balances are rebuilt from
   stored blocks; token and NFT tables are backfilled from the node without dropping history.
+
+- Consistency: on startup and about every five minutes, the indexer finds blocks whose indexed
+  transaction count differs from the block and re-indexes the missing transactions.
+- The web page includes footer links to the Blazar Bot Chain apps and the live pool dashboard.
+
+For a Linux server with systemd and Caddy, see [deploy/README.md](deploy/README.md).
 
 ## Read-only and safe to expose
 
@@ -82,9 +89,12 @@ catches up. The node's default limit is 20 requests/s per client; keep `--rps` b
 - Address history covers Transfer senders and recipients, contract creations and the
   sender of every transaction. Native token/NFT calls are decoded (module 1 and 2) so
   recipients and asset ids show on the token, NFT and address pages.
-- Indexed BBC holder balances follow coinbase payouts, fees, native transfers and
-  successful contract-call value. Live `bbc_getAccount` remains the source of truth on
-  the address page if a storage-deposit delta is not present on the receipt.
+- Holder rankings and address ranks use balances read with `bbc_getAccount` into the
+  `real_balance` table. A background thread discovers addresses, including recipients of pool
+  payout batches, re-reads all known addresses about every 60 seconds, and refreshes addresses
+  touched by new blocks sooner. Before the first refresh completes, holders fall back to the
+  derived index, which follows coinbase payouts, fees, native transfers and successful
+  contract-call value. Live `bbc_getAccount` remains the source of truth on the address page.
 - `bbc_getLogs` is used only when a receipt cannot serve events, and never spans more
   than 1000 blocks.
 - The decoder follows docs/ENCODING.md. If a future release changes the encoding, update
