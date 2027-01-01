@@ -636,6 +636,13 @@ CREATE TABLE IF NOT EXISTS holder_delta(height INTEGER, seq INTEGER, address TEX
 CREATE TABLE IF NOT EXISTS real_balance(address TEXT PRIMARY KEY, balance TEXT,
   checked_height INTEGER, checked_at INTEGER, touched INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS payout_scan(txid TEXT PRIMARY KEY, n INTEGER);
+CREATE TABLE IF NOT EXISTS internal_xfer(
+  txid TEXT, seq INTEGER, height INTEGER, idx INTEGER, from_addr TEXT, to_addr TEXT,
+  amount TEXT, kind TEXT, batch_id TEXT, PRIMARY KEY(txid, seq));
+CREATE INDEX IF NOT EXISTS internal_xfer_to ON internal_xfer(to_addr, height DESC, idx DESC);
+CREATE INDEX IF NOT EXISTS internal_xfer_from ON internal_xfer(from_addr, height DESC, idx DESC);
+CREATE INDEX IF NOT EXISTS internal_xfer_h ON internal_xfer(height);
+CREATE TABLE IF NOT EXISTS internal_scan(txid TEXT PRIMARY KEY, height INTEGER, n INTEGER, ok INTEGER);
 CREATE INDEX IF NOT EXISTS holder_delta_h ON holder_delta(height);
 CREATE TABLE IF NOT EXISTS tokens(
   id TEXT PRIMARY KEY, kind TEXT, symbol TEXT, name TEXT, decimals INTEGER, creator TEXT,
@@ -709,10 +716,39 @@ def _schema_current(db):
         return False
 
 
+def _ensure_internal_tables(db):
+    """Additive tables for internal (contract-executed) payments; never triggers a rebuild."""
+    have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if {"internal_xfer", "internal_scan", "token_event_scan", "contract_token_meta", "real_token_bal"} <= have:
+        return
+    db.executescript("""
+CREATE TABLE IF NOT EXISTS internal_xfer(
+  txid TEXT, seq INTEGER, height INTEGER, idx INTEGER, from_addr TEXT, to_addr TEXT,
+  amount TEXT, kind TEXT, batch_id TEXT, PRIMARY KEY(txid, seq));
+CREATE INDEX IF NOT EXISTS internal_xfer_to ON internal_xfer(to_addr, height DESC, idx DESC);
+CREATE INDEX IF NOT EXISTS internal_xfer_from ON internal_xfer(from_addr, height DESC, idx DESC);
+CREATE INDEX IF NOT EXISTS internal_xfer_h ON internal_xfer(height);
+CREATE TABLE IF NOT EXISTS internal_scan(txid TEXT PRIMARY KEY, height INTEGER, n INTEGER, ok INTEGER);
+CREATE TABLE IF NOT EXISTS token_event_scan(txid TEXT PRIMARY KEY, height INTEGER, n INTEGER, ok INTEGER);
+CREATE TABLE IF NOT EXISTS contract_token_meta(
+  contract TEXT, ref TEXT, token_id TEXT, extra TEXT, PRIMARY KEY(contract, ref));
+CREATE TABLE IF NOT EXISTS real_token_bal(
+  token_id TEXT, address TEXT, balance TEXT, checked_height INTEGER, checked_at INTEGER,
+  PRIMARY KEY(token_id, address));
+CREATE INDEX IF NOT EXISTS ix_txfer_txid ON token_xfer(txid);
+CREATE INDEX IF NOT EXISTS ix_txfer_from ON token_xfer(from_addr, height DESC, idx DESC);
+CREATE INDEX IF NOT EXISTS ix_txfer_to ON token_xfer(to_addr, height DESC, idx DESC);
+CREATE INDEX IF NOT EXISTS ix_rtbal_tok ON real_token_bal(token_id);
+CREATE INDEX IF NOT EXISTS ix_rtbal_addr ON real_token_bal(address);
+""")
+    db.commit()
+
+
 def open_db(path):
     db = sqlite3.connect(path, timeout=30)
     db.row_factory = sqlite3.Row
     if _schema_current(db):
+        _ensure_internal_tables(db)
         return db  # read-only check; avoids competing for the write lock on every new request thread
     db.executescript(SCHEMA)
     migrate_db(db)
@@ -725,6 +761,7 @@ def open_db(path):
                              "INSERT INTO real_balance SELECT * FROM real_balance_old;"
                              "DROP TABLE real_balance_old;")
             db.commit()
+    _ensure_internal_tables(db)
     return db
 
 
@@ -759,6 +796,424 @@ def payout_recipients(raw_hex, hrp):
         out.append(bech32m_encode(hrp, args[p:p + 32]))
         p += 48
     return out
+
+
+# --------------------------------------------------------------------------- internal payments
+# Pool payout batches are contract calls: the operator sends the batch total to the payout
+# contract, and the contract forwards each share with an internal transfer. The node exposes
+# no traces, internal transfers or historical balances (bbc_simulate only runs against the
+# current head and rejects old transactions as Expired), and the receipt's PayoutBatch event
+# carries only batch id, recipient count and total. The per-recipient payments are therefore
+# recovered from the call arguments, and cross-checked against the PayoutBatch event and the
+# attached call value (the contract requires sum(amounts) == value).
+POOL_CONTRACTS = {
+    "bbc1qzw2mqmtsu49xgawxea2ccysukvzdmve5vm4llqftq86lz4cqu5axfcrwca": "Pool #1",
+    "bbc1qr8t7mg5r3nlmj083ahze76sut36wm35gvn7sjmy2f86fw6f9edd7e6n2lk": "Pool #2",
+}
+TOPIC_PAYOUT_BATCH = topic32("PayoutBatch")
+INTERNAL_BACKFILL_BATCH = 24   # historical payout txs fetched per indexer loop (node rps is shared)
+
+
+def payout_batch_events(events):
+    """PayoutBatch events: (contract, batch_id, recipient_count, total)."""
+    out = []
+    for ev in events or []:
+        if (ev.get("topic") or "").lower() != TOPIC_PAYOUT_BATCH:
+            continue
+        try:
+            d = bytes.fromhex(ev.get("data") or "")
+        except ValueError:
+            continue
+        if len(d) < 28:
+            continue
+        out.append((ev.get("contract"), int.from_bytes(d[0:8], "little"),
+                    int.from_bytes(d[8:12], "little"), int.from_bytes(d[12:28], "little")))
+    return out
+
+
+def decode_distribute(raw_hex, hrp):
+    """(batch_id, [(recipient, amount)]) from a pool 'distribute' call, or None."""
+    b = bytes.fromhex(raw_hex)
+    if len(b) < 93 or b[92] != 3:
+        return None
+    o = 93 + 48
+    elen, = struct.unpack_from("<I", b, o)
+    o += 4
+    if elen > 64 or b[o:o + elen] != b"distribute":
+        return None
+    o += elen
+    alen, = struct.unpack_from("<I", b, o)
+    args = b[o + 4:o + 4 + alen]
+    if len(args) != alen or len(args) < 8 + 48 or (len(args) - 8) % 48:
+        return None
+    batch = int.from_bytes(args[:8], "little")
+    out = []
+    for p in range(8, len(args), 48):
+        out.append((bech32m_encode(hrp, args[p:p + 32]), int.from_bytes(args[p + 32:p + 48], "little")))
+    return batch, out
+
+
+def pool_payout_transfers(raw_hex, hrp, to_addr, value, status, events):
+    """Internal BBC payments made by a pool payout call.
+
+    Returns (payments, None) or (None, reason). payments is a list of dicts."""
+    try:
+        dec = decode_distribute(raw_hex, hrp)
+    except (struct.error, IndexError, ValueError):
+        return None, "undecodable"
+    if dec is None:
+        return None, "not a distribute call"
+    if status != "success":
+        return [], None
+    batch, recs = dec
+    total = sum(a for _, a in recs)
+    if value is not None and int(value) != total:
+        return None, "call value differs from recipient total"
+    evs = payout_batch_events(events)
+    if evs:
+        match = [e for e in evs if e[1] == batch and e[2] == len(recs) and e[3] == total
+                 and (not e[0] or not to_addr or e[0] == to_addr)]
+        if not match:
+            return None, "PayoutBatch event differs from call arguments"
+    elif to_addr not in POOL_CONTRACTS:
+        return None, "no PayoutBatch event"
+    return [{"seq": i, "from": to_addr, "to": a, "amount": str(amt), "kind": "pool_payout",
+             "batch_id": str(batch)} for i, (a, amt) in enumerate(recs)], None
+
+
+def is_payout_candidate(action, entry, to_addr, events):
+    if action != 3 or entry != "distribute":
+        return False
+    return to_addr in POOL_CONTRACTS or bool(payout_batch_events(events))
+
+
+KNOWN_ADDRESSES = {
+    "bbc1qzw2mqmtsu49xgawxea2ccysukvzdmve5vm4llqftq86lz4cqu5axfcrwca": {
+        "label": "Pool #1 Payout Contract", "category": "pool", "url": "https://pool.blazarforce.net",
+    },
+    "bbc1qzrdhym0rqwmwf53mhqfhpt7kg3dlg5utuqmzf5m323qfsjl96hysqtaem4": {
+        "label": "Pool #1 Payout Wallet", "category": "pool", "url": "https://pool.blazarforce.net",
+    },
+    "bbc1qr8t7mg5r3nlmj083ahze76sut36wm35gvn7sjmy2f86fw6f9edd7e6n2lk": {
+        "label": "Pool #2 Payout Contract", "category": "pool", "url": "https://pool2.blazarforce.net",
+    },
+    "bbc1qqr3padpy5kt3wa03qrwajxx52mw03mhydf3jy7wxt2r2r4p55jfgf0cjzc": {
+        "label": "Pool #2 Payout Wallet", "category": "pool", "url": "https://pool2.blazarforce.net",
+    },
+    "bbc1qz4v3tjuhjyy35e2amnmgy2yfn5j0mk7xgnr33y0mprujx5qq8gnukj2ygx": {
+        "label": "Staking Rewards Contract", "category": "staking", "url": "https://staking.blazarforce.net",
+    },
+    "bbc1qr3yp5stldzelhz56vkqy409dysfv08eh3qm9aks3y4fsk5ltqehz603sje": {
+        "label": "Staking Publisher", "category": "staking", "url": "https://staking.blazarforce.net",
+    },
+    "bbc1qq55qnd0agznxverlg7j87egwtcg6dss0cvwcn9f9l0c3skm36e3cz82pl4": {
+        "label": "QK Rewards Claim Contract", "category": "contract",
+    },
+    "bbc1qrt53ctqh6vvzpea9rhmu555df8jv0jvm4vjq8lrz6aalcvvlkwtsrx5l0h": {
+        "label": "BBC DEX Contract", "category": "contract",
+    },
+    "bbc1qzutl5ahtwr637jdyz7htdr0cpvwufldtd35ej8vyfur707y50ydumcxyjw": {
+        "label": "QK Treasury / Creator", "category": "treasury",
+    },
+    "bbc1qp4j2e9eejpff4cltx9lmtkqnmnndjnt0sd0wca5qrzz2fcejkc0zz7kt4g": {
+        "label": "NFT Launchpad Contract", "category": "contract",
+    },
+    "bbc1qprvyfjg42js69gmz4pm44apf4shkth3zwvra2x2nedp4na45muecf0aqxr": {
+        "label": "NFT Marketplace Contract", "category": "contract",
+    },
+    "bbc1qq489j5y9ee57g85psuj0n39fwzrnxpc93g9qfkfnd820055hhyy22lkpmu": {
+        "label": "NFT Collection Offers", "category": "contract",
+    },
+    "bbc1qpwczfg2hunmlzql29t9l2m39qtzg4n0ar4xs4t0trwdxqefxw977c42uss": {
+        "label": "HTLC Bridge Contract", "category": "contract",
+    },
+}
+
+ZERO32_HEX = "00" * 32
+TOPIC_CAMPAIGN_OPENED = topic32("CampaignOpened")
+TOPIC_REWARD_CLAIMED = topic32("RewardClaimed")
+TOPIC_CLAIM_INIT = topic32("Init")
+TOPIC_CLAIM = topic32("Claim")
+TOPIC_DEX_SWAP = topic32("Swap")
+TOPIC_DEX_MINT = topic32("Mint")
+TOPIC_DEX_BURN = topic32("Burn")
+TOKEN_BACKFILL_BATCH = 200
+TOKEN_EVENT_SEQ_BASE = 1000
+
+_MAINNET_CONTRACT_TOKEN_FALLBACK = {
+    ("bbc1qz4v3tjuhjyy35e2amnmgy2yfn5j0mk7xgnr33y0mprujx5qq8gnukj2ygx", "campaign:1"):
+        "4382b24a92d2b295d1799f6c1aae4dc1a0e39b8e25468cc643ec1ef9a24dd298",
+    ("bbc1qq55qnd0agznxverlg7j87egwtcg6dss0cvwcn9f9l0c3skm36e3cz82pl4", "token"):
+        "4382b24a92d2b295d1799f6c1aae4dc1a0e39b8e25468cc643ec1ef9a24dd298",
+}
+
+
+def dex_pool_id(token_id_hex):
+    """BBC DEX pool id = tagged_hash('BBC/v1/contract-hash', ZERO32 || token_id)."""
+    return tagged_hash("BBC/v1/contract-hash", bytes(32), bytes.fromhex(token_id_hex)).hex()
+
+
+def _meta_token_get(db, contract, ref):
+    r = db.execute("SELECT token_id FROM contract_token_meta WHERE contract=? AND ref=?",
+                   (contract, ref)).fetchone()
+    if r and r["token_id"]:
+        return r["token_id"]
+    return _MAINNET_CONTRACT_TOKEN_FALLBACK.get((contract, ref))
+
+
+def _meta_token_set(db, contract, ref, token_id, extra=""):
+    db.execute("INSERT OR REPLACE INTO contract_token_meta VALUES(?,?,?,?)",
+               (contract, ref, token_id.lower(), extra))
+
+
+def dex_pool_token(db, contract, pool_id_hex):
+    """Resolve a BBC DEX pool_id to its non-BBC module-1 token_id."""
+    pool_id_hex = pool_id_hex.lower()
+    cached = _meta_token_get(db, contract, f"pool:{pool_id_hex}")
+    if cached:
+        return cached
+    for r in db.execute("SELECT id FROM tokens"):
+        tid = (r["id"] or "").lower()
+        if looks_like_hex64(tid):
+            try:
+                if dex_pool_id(tid) == pool_id_hex:
+                    _meta_token_set(db, contract, f"pool:{pool_id_hex}", tid)
+                    return tid
+            except ValueError:
+                continue
+    return None
+
+
+def _decode_dex_pair_args(raw_hex):
+    """Extract (asset_a_hex, asset_b_hex) from DEX add_liquidity/remove_liquidity calldata."""
+    if not raw_hex:
+        return None
+    try:
+        b = bytes.fromhex(raw_hex)
+        o = 1 + 4 + 32 + 8 + 8 + 16 + 16 + 8 + 16
+        if o >= len(b) or b[o] != 3:
+            return None
+        o += 1 + 32 + 16
+        elen = struct.unpack_from("<H", b, o)[0]
+        o += 2 + elen
+        alen = struct.unpack_from("<I", b, o)[0]
+        o += 4
+        if alen < 64 or o + 64 > len(b):
+            return None
+        return b[o:o + 32].hex(), b[o + 32:o + 64].hex()
+    except Exception:
+        return None
+
+
+def decode_contract_token_events(db, hrp, sender, to_addr, tx_amount, status, events, raw_hex=None):
+    """Decode contract-emitted module-1 token movements (Staking, QK Claim, BBC DEX)."""
+    if status != "success" or not events:
+        return []
+    out = []
+    pair_args = None
+    for ev in events:
+        topic = (ev.get("topic") or "").lower()
+        contract = _event_contract(ev, hrp)
+        if not contract:
+            continue
+        try:
+            d = bytes.fromhex(ev.get("data") or "")
+        except ValueError:
+            continue
+        if topic == TOPIC_CAMPAIGN_OPENED and len(d) >= 88:
+            cid, o = _u64(d, 0)
+            sponsor_raw, o = _b32(d, o)
+            tid_raw, o = _b32(d, o)
+            budget, o = _u128(d, o)
+            tid = tid_raw.hex()
+            if tid != ZERO32_HEX:
+                _meta_token_set(db, contract, f"campaign:{cid}", tid)
+                if budget > 0:
+                    out.append({
+                        "token_id": tid, "from": addr_of(hrp, sponsor_raw),
+                        "to": contract, "amount": str(budget), "kind": "campaign_fund",
+                    })
+        elif topic == TOPIC_REWARD_CLAIMED and len(d) >= 64:
+            cid, o = _u64(d, 0)
+            _epoch, o = _u64(d, o)
+            claimer_raw, o = _b32(d, o)
+            amount, o = _u128(d, o)
+            tid = _meta_token_get(db, contract, f"campaign:{cid}")
+            if tid and amount > 0:
+                out.append({
+                    "token_id": tid, "from": contract,
+                    "to": addr_of(hrp, claimer_raw), "amount": str(amount), "kind": "reward_claim",
+                })
+        elif topic == TOPIC_CLAIM_INIT and len(d) == 64:
+            tid = d[32:64].hex()
+            if tid != ZERO32_HEX:
+                _meta_token_set(db, contract, "token", tid)
+        elif topic == TOPIC_CLAIM and len(d) >= 48:
+            recip_raw, o = _b32(d, 0)
+            amount, o = _u128(d, o)
+            tid = _meta_token_get(db, contract, "token")
+            if tid and amount > 0:
+                out.append({
+                    "token_id": tid, "from": contract,
+                    "to": addr_of(hrp, recip_raw), "amount": str(amount), "kind": "reward_claim",
+                })
+        elif topic == TOPIC_DEX_SWAP and len(d) >= 128:
+            pool_id = d[0:32].hex()
+            asset_in = d[32:64].hex()
+            amount_in, _ = _u128(d, 64)
+            amount_out, _ = _u128(d, 80)
+            recip = addr_of(hrp, d[96:128])
+            if asset_in != ZERO32_HEX and amount_in > 0:
+                _meta_token_set(db, contract, f"pool:{pool_id}", asset_in)
+                out.append({
+                    "token_id": asset_in, "from": sender,
+                    "to": contract, "amount": str(amount_in), "kind": "swap_in",
+                })
+            elif asset_in == ZERO32_HEX and amount_out > 0:
+                tid = dex_pool_token(db, contract, pool_id)
+                if tid:
+                    out.append({
+                        "token_id": tid, "from": contract,
+                        "to": recip, "amount": str(amount_out), "kind": "swap_out",
+                    })
+        elif topic in (TOPIC_DEX_MINT, TOPIC_DEX_BURN) and len(d) >= 96:
+            pool_id = d[0:32].hex()
+            owner = addr_of(hrp, d[32:64])
+            amt_a, _ = _u128(d, 64)
+            amt_b, _ = _u128(d, 80)
+            shares = _u128(d, 96)[0] if len(d) >= 112 else 0
+            tid = dex_pool_token(db, contract, pool_id)
+            if not tid:
+                continue
+            if pair_args is None and raw_hex:
+                pair_args = _decode_dex_pair_args(raw_hex) or ()
+            tok_amt = None
+            if pair_args and len(pair_args) == 2:
+                a_hex, b_hex = pair_args
+                if a_hex == tid:
+                    tok_amt = amt_a
+                elif b_hex == tid:
+                    tok_amt = amt_b
+            if tok_amt is None and topic == TOPIC_DEX_MINT:
+                bbc_sent = int(tx_amount or 0)
+                if amt_a == bbc_sent and amt_b != bbc_sent:
+                    tok_amt = amt_b
+                elif amt_b == bbc_sent and amt_a != bbc_sent:
+                    tok_amt = amt_a
+                elif bbc_sent > 0 and amt_a <= bbc_sent < amt_b:
+                    tok_amt = amt_b
+                elif bbc_sent > 0 and amt_b <= bbc_sent < amt_a:
+                    tok_amt = amt_a
+            if tok_amt and tok_amt > 0:
+                if topic == TOPIC_DEX_MINT:
+                    out.append({
+                        "token_id": tid, "from": sender,
+                        "to": contract, "amount": str(tok_amt), "kind": "liquidity_add",
+                    })
+                else:
+                    out.append({
+                        "token_id": tid, "from": contract,
+                        "to": owner, "amount": str(tok_amt), "kind": "liquidity_remove",
+                    })
+            if shares > 0:
+                out.append({
+                    "token_id": pool_id,
+                    "from": None if topic == TOPIC_DEX_MINT else owner,
+                    "to": owner if topic == TOPIC_DEX_MINT else None,
+                    "amount": str(shares),
+                    "kind": "lp_mint" if topic == TOPIC_DEX_MINT else "lp_burn",
+                    "_lp": {"dex": contract, "pair_token_id": tid},
+                })
+    return out
+
+
+def _ensure_lp_token(db, dex_contract, pool_id, pair_tid, height, txid):
+    """Register or update a BBC DEX LP share token in the tokens table."""
+    base = db.execute("SELECT symbol, name, decimals FROM tokens WHERE id=?", (pair_tid,)).fetchone()
+    sym_base = (base["symbol"] if base and base["symbol"] else pair_tid[:8].upper())
+    name_base = (base["name"] if base and base["name"] else sym_base)
+    lp_sym = f"{sym_base}/BBC LP"
+    lp_name = f"{name_base} / BBC LP Shares"
+    row = db.execute("SELECT created_height, created_txid FROM tokens WHERE id=?", (pool_id,)).fetchone()
+    if not row:
+        db.execute(
+            "INSERT INTO tokens VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (pool_id, "lp", lp_sym, lp_name, 18, dex_contract, "0", "0", 0, 0, "0", height, txid, 0),
+        )
+    elif row["created_height"] is None or height < row["created_height"]:
+        db.execute(
+            "UPDATE tokens SET created_height=?, created_txid=?, symbol=?, name=? WHERE id=?",
+            (height, txid, lp_sym, lp_name, pool_id),
+        )
+    _meta_token_set(db, dex_contract, f"pool:{pool_id}", pair_tid,
+                    extra=json.dumps({"pair_token_id": pair_tid, "pair_symbol": sym_base, "dex": dex_contract}))
+
+
+def _recompute_lp_token_state(db, pool_id):
+    """Idempotently recompute LP token_bal, holders, and total_supply from token_xfer (order-independent)."""
+    bals = {}
+    supply = 0
+    for r in db.execute(
+        "SELECT from_addr, to_addr, amount FROM token_xfer WHERE token_id=? ORDER BY height ASC, idx ASC, seq ASC",
+        (pool_id,),
+    ):
+        amt = int(r["amount"] or 0)
+        frm, to = r["from_addr"], r["to_addr"]
+        if not frm and to:
+            supply += amt
+            bals[to] = bals.get(to, 0) + amt
+        elif frm and not to:
+            supply = max(0, supply - amt)
+            bals[frm] = max(0, bals.get(frm, 0) - amt)
+        elif frm and to:
+            bals[frm] = max(0, bals.get(frm, 0) - amt)
+            bals[to] = bals.get(to, 0) + amt
+    db.execute("DELETE FROM token_bal WHERE token_id=?", (pool_id,))
+    holders = 0
+    for addr, bal in bals.items():
+        if bal > 0:
+            db.execute("INSERT INTO token_bal VALUES(?,?,?)", (pool_id, addr, str(bal)))
+            holders += 1
+    db.execute("UPDATE tokens SET total_supply=?, holders=? WHERE id=?", (str(supply), holders, pool_id))
+
+
+def record_contract_token_transfers(db, hrp, height, idx, txid, sender, to_addr, tx_amount,
+                                    status, events, raw_hex=None):
+    """Persist decoded contract-emitted token transfers idempotently."""
+    xfers = decode_contract_token_events(db, hrp, sender, to_addr, tx_amount, status, events, raw_hex)
+    db.execute("DELETE FROM token_xfer WHERE txid=? AND seq>=?", (txid, TOKEN_EVENT_SEQ_BASE))
+    lp_touched = set()
+    for i, x in enumerate(xfers):
+        lp = x.get("_lp")
+        if lp:
+            _ensure_lp_token(db, lp["dex"], x["token_id"], lp["pair_token_id"], height, txid)
+            lp_touched.add(x["token_id"])
+        db.execute(
+            "INSERT OR REPLACE INTO token_xfer VALUES(?,?,?,?,?,?,?,?,?)",
+            (height, idx, TOKEN_EVENT_SEQ_BASE + i, txid, x["token_id"],
+             x["from"], x["to"], x["amount"], x["kind"]),
+        )
+    for pool_id in lp_touched:
+        _recompute_lp_token_state(db, pool_id)
+    db.execute(
+        "INSERT OR REPLACE INTO token_event_scan VALUES(?,?,?,?)",
+        (txid, height, len(xfers), 1),
+    )
+    return len(xfers)
+
+
+def record_internal(db, hrp, height, idx, txid, raw_hex, to_addr, value, status, events):
+    pays, why = pool_payout_transfers(raw_hex, hrp, to_addr, value, status, events)
+    db.execute("DELETE FROM internal_xfer WHERE txid=?", (txid,))
+    if pays is None:
+        db.execute("INSERT OR REPLACE INTO internal_scan VALUES(?,?,?,0)", (txid, height, 0))
+        print(f"internal: payout tx {txid[:12]} at {height} not indexed: {why}", flush=True)
+        return 0
+    for p in pays:
+        db.execute("INSERT OR REPLACE INTO internal_xfer VALUES(?,?,?,?,?,?,?,?,?)",
+                   (txid, p["seq"], height, idx, p["from"], p["to"], p["amount"], p["kind"], p["batch_id"]))
+    db.execute("INSERT OR REPLACE INTO internal_scan VALUES(?,?,?,1)", (txid, height, len(pays)))
+    return len(pays)
 
 
 def known_addresses_sql():
@@ -887,8 +1342,7 @@ def apply_asset_op(db, op):
             supply += int(op["amount"])
         elif op.get("from") and not op.get("to"):
             supply = max(0, supply - int(op["amount"]))
-        summed = sum(int(r[0]) for r in db.execute("SELECT balance FROM token_bal WHERE token_id=?", (op["id"],)))
-        db.execute("UPDATE tokens SET total_supply=? WHERE id=?", (str(summed), op["id"]))
+        db.execute("UPDATE tokens SET total_supply=? WHERE id=?", (str(supply), op["id"]))
         db.execute("INSERT OR REPLACE INTO token_xfer VALUES(?,?,?,?,?,?,?,?,?)", (
             op["height"], op["idx"], op["seq"], op["txid"], op["id"], op.get("from"), op.get("to"),
             op["amount"], op.get("kind_xfer") or kind))
@@ -1076,6 +1530,20 @@ class Indexer(threading.Thread):
             if height % 50 == 0 or height == best:
                 db.commit()
         db.commit()
+        try:
+            self.backfill_internal(db)
+        except NodeError:
+            raise
+        except Exception as e:
+            db.rollback()
+            print(f"internal backfill failed: {e!r}", flush=True)
+        try:
+            self.backfill_tokens(db)
+        except NodeError:
+            raise
+        except Exception as e:
+            db.rollback()
+            print(f"token backfill failed: {e!r}", flush=True)
         now = time.monotonic()
         if now - getattr(self, "_last_check", 0) > 300:
             self._last_check = now
@@ -1102,6 +1570,12 @@ class Indexer(threading.Thread):
         db.execute("DELETE FROM txs WHERE height>?", (height,))
         db.execute("DELETE FROM addr_tx WHERE height>?", (height,))
         db.execute("DELETE FROM asset_ops WHERE height>?", (height,))
+        try:
+            db.execute("DELETE FROM internal_xfer WHERE height>?", (height,))
+            db.execute("DELETE FROM internal_scan WHERE height>?", (height,))
+            db.execute("DELETE FROM token_event_scan WHERE height>?", (height,))
+        except sqlite3.Error:
+            pass
         rebuild_assets(db)
         db.commit()
 
@@ -1164,6 +1638,64 @@ class Indexer(threading.Thread):
             self.index_assets(db, hrp, height, t["idx"], t["txid"], d,
                               {"status": t["status"], "events": events,
                                "contract_address": t["contract_address"]})
+
+    def backfill_internal(self, db, budget=INTERNAL_BACKFILL_BATCH):
+        """Fetch historical pool payout calls a few at a time and record their payments."""
+        if not self.state.get("chain"):
+            return 0
+        rows = db.execute(
+            "SELECT txid, height, idx, to_addr, amount, status, events FROM txs WHERE action=3 "
+            "AND json_extract(info,'$.entry')='distribute' "
+            "AND txid NOT IN (SELECT txid FROM internal_scan) ORDER BY height DESC LIMIT ?",
+            (budget,)).fetchall()
+        left_sql = ("SELECT COUNT(*) n FROM txs WHERE action=3 AND json_extract(info,'$.entry')='distribute' "
+                    "AND txid NOT IN (SELECT txid FROM internal_scan)")
+        if not rows:
+            if self.state.get("internal_backfill_left") != 0:
+                self.state["internal_backfill_left"] = 0
+            return 0
+        hrp = HRPS.get(self.state["chain"]["network"], "bbc")
+        done = 0
+        for r in rows:
+            db.commit()
+            t = self.node.call("bbc_getTransaction", txid=r["txid"])
+            events = json.loads(r["events"]) if r["events"] else []
+            record_internal(db, hrp, r["height"], r["idx"], r["txid"], t["raw"], r["to_addr"],
+                            r["amount"], r["status"], events)
+            db.commit()
+            done += 1
+        left = db.execute(left_sql).fetchone()["n"]
+        prev = self.state.get("internal_backfill_left")
+        self.state["internal_backfill_left"] = left
+        if prev is None or left == 0 or done and left // 500 != (left + done) // 500:
+            print(f"internal backfill: {done} payout txs processed, {left} left", flush=True)
+        return done
+
+    def backfill_tokens(self, db, budget=TOKEN_BACKFILL_BATCH):
+        """Newest-first background scan of contract txs for token movements."""
+        hrp = HRPS.get((self.state["chain"] or {}).get("network", "mainnet"), "bbc")
+        rows = db.execute(
+            "SELECT txid, height, idx, sender, to_addr, amount, status, events FROM txs "
+            "WHERE action IN (2, 3) AND events IS NOT NULL AND length(events) > 2 "
+            "AND txid NOT IN (SELECT txid FROM token_event_scan) "
+            "ORDER BY height DESC, idx DESC LIMIT ?", (budget,),
+        ).fetchall()
+        if not rows:
+            return 0
+        for r in rows:
+            events = json.loads(r["events"] or "[]")
+            raw_hex = None
+            if any((e.get("topic") or "").lower() == TOPIC_DEX_BURN for e in events):
+                try:
+                    raw_hex = self.node.call("bbc_getTransaction", txid=r["txid"]).get("raw")
+                except NodeError:
+                    raw_hex = None
+            record_contract_token_transfers(
+                db, hrp, r["height"], r["idx"], r["txid"], r["sender"],
+                r["to_addr"], r["amount"], r["status"], events, raw_hex=raw_hex,
+            )
+        db.commit()
+        return len(rows)
 
     def logs_for_tx(self, height, txid):
         out, cursor = [], None
@@ -1326,6 +1858,20 @@ class Indexer(threading.Thread):
                 self._hseq = holder_apply(db, height, self._hseq, d["sender"], -int(dep))
         if events_ok:
             self.index_assets(db, hrp, height, idx, txid, d, r)
+        if is_payout_candidate(d["action"], (d.get("extra") or {}).get("entry"), d["to"], events):
+            try:
+                record_internal(db, hrp, height, idx, txid, t["raw"], d["to"], d["amount"],
+                                r.get("status"), events)
+            except sqlite3.Error as e:
+                print(f"internal: could not record payout {txid[:12]}: {e!r}", flush=True)
+        if d["action"] in (2, 3) and events:
+            try:
+                record_contract_token_transfers(
+                    db, hrp, height, idx, txid, d["sender"], d["to"],
+                    d["amount"], r.get("status"), events, raw_hex=t.get("raw"),
+                )
+            except sqlite3.Error as e:
+                print(f"token_xfer: could not record {txid[:12]}: {e!r}", flush=True)
         return int(fees[2] or 0)
 
     def index_assets(self, db, hrp, height, idx, txid, d, receipt):
@@ -1611,6 +2157,58 @@ class BalanceRefresher(threading.Thread):
             n += 1
         return n
 
+    def refresh_token_balances(self, db, budget=10):
+        """Gently refresh authoritative module-1 token balances via bbc_getTokenBalances."""
+        now = int(time.time())
+        h = self.height(db)
+        rows = db.execute(
+            "SELECT DISTINCT a FROM ("
+            "  SELECT from_addr a FROM token_xfer WHERE from_addr IS NOT NULL AND from_addr != '' "
+            "  UNION SELECT to_addr a FROM token_xfer WHERE to_addr IS NOT NULL AND to_addr != '' "
+            "  UNION SELECT address a FROM token_bal WHERE address IS NOT NULL AND address != ''"
+            ") WHERE a NOT IN (SELECT address FROM real_token_bal WHERE checked_at > ?) "
+            "LIMIT ?", (now - 300, budget),
+        ).fetchall()
+        addrs = [r[0] for r in rows if looks_like_address(r[0])]
+        if not addrs:
+            return
+        for addr in addrs:
+            try:
+                res = self.node.call("bbc_getTokenBalances", address=addr, limit=100)
+            except NodeError:
+                return
+            items = (res or {}).get("items") or []
+            seen = set()
+            for it in items:
+                if it.get("module") != 1:
+                    continue
+                tid = (it.get("asset") or "").lower()
+                amt = str(it.get("amount") or "0")
+                if not looks_like_hex64(tid):
+                    continue
+                seen.add(tid)
+                if amt != "0":
+                    db.execute(
+                        "INSERT OR REPLACE INTO real_token_bal VALUES(?,?,?,?,?)",
+                        (tid, addr, amt, h, now),
+                    )
+                else:
+                    db.execute("DELETE FROM real_token_bal WHERE token_id=? AND address=?", (tid, addr))
+                if it.get("symbol") or it.get("decimals") is not None:
+                    tok = db.execute("SELECT symbol, decimals FROM tokens WHERE id=?", (tid,)).fetchone()
+                    if tok and not tok["symbol"] and it.get("symbol"):
+                        db.execute("UPDATE tokens SET symbol=?, decimals=? WHERE id=?",
+                                   (it.get("symbol"), int(it.get("decimals") or 0), tid))
+            if seen:
+                placeholders = ",".join("?" for _ in seen)
+                db.execute(
+                    f"DELETE FROM real_token_bal WHERE address=? AND token_id NOT IN ({placeholders})",
+                    [addr, *seen],
+                )
+            else:
+                db.execute("DELETE FROM real_token_bal WHERE address=?", (addr,))
+            db.commit()
+
     def cycle(self, db):
         self.discover(db)
         # prompt refresh for addresses touched by new blocks or reorgs
@@ -1624,6 +2222,7 @@ class BalanceRefresher(threading.Thread):
         start = time.monotonic()
         self.refresh(db, addrs)
         self.state["last_full_refresh"] = int(time.time())
+        self.refresh_token_balances(db)
         # touched addresses: check frequently while waiting for the next full pass
         while time.monotonic() - start < REAL_REFRESH_SECS:
             self.discover(db)
@@ -1732,6 +2331,15 @@ class Api:
             except sqlite3.Error:
                 pass
             out["token_count"] = db.execute("SELECT COUNT(*) n FROM tokens").fetchone()["n"]
+            out["token_transfer_count"] = db.execute("SELECT COUNT(*) n FROM token_xfer").fetchone()["n"]
+            out["tx_count"] = db.execute("SELECT COUNT(*) n FROM txs").fetchone()["n"]
+            try:
+                out["token_backfill_left"] = db.execute(
+                    "SELECT COUNT(*) n FROM txs WHERE action IN (2, 3) AND events IS NOT NULL "
+                    "AND length(events) > 2 AND txid NOT IN (SELECT txid FROM token_event_scan)"
+                ).fetchone()["n"]
+            except sqlite3.Error:
+                out["token_backfill_left"] = 0
             out["nft_collections"] = db.execute("SELECT COUNT(*) n FROM collections").fetchone()["n"]
             out["nft_items"] = db.execute("SELECT COUNT(*) n FROM nft_items").fetchone()["n"]
         return out
@@ -1785,11 +2393,17 @@ class Api:
         r = self.db.execute("SELECT * FROM txs WHERE txid=?", (txid,)).fetchone()
         if r:
             t = tx_row(r)
+            blk = self.db.execute("SELECT ts FROM blocks WHERE height=?", (r["height"],)).fetchone()
+            t["ts"] = blk["ts"] if blk else None
+            info = json.loads(r["info"] or "{}")
             t.update(nonce=r["nonce"], fee_to_miner_pool=fmt_bbc(r["fee_pool"] or 0),
                      fee_to_vault=fmt_bbc(r["fee_vault"] or 0), tip=fmt_bbc(r["tip"] or 0),
-                     contract_address=r["contract_address"], info=json.loads(r["info"] or "{}"))
+                     contract_address=r["contract_address"], info=info)
             tip = self.ix.state["best_height"]
             t["confirmations"] = (tip - r["height"] + 1) if tip is not None else None
+            t.update(self.internal_for_tx(r))
+            t["token_transfers"] = self._token_transfers_for_tx(r["txid"])
+            t["token_approval"] = self._token_approval_for_tx(r["sender"], info)
             return t
         try:  # maybe pending or not indexed yet: ask the node (read-only)
             n = self.node.call("bbc_getTransaction", txid=txid)
@@ -1806,6 +2420,127 @@ class Api:
         except TxDecodeError:
             pass
         return t
+
+    def labels(self):
+        return KNOWN_ADDRESSES
+
+    def _decimals_known(self, tok):
+        if not tok:
+            return False
+        if tok["decimals"] is None:
+            return False
+        if tok["kind"] == "contract" and tok["decimals"] == 0 and not tok["symbol"]:
+            return False
+        return True
+
+    def _token_transfers_for_tx(self, txid):
+        rows = self.db.execute(
+            "SELECT x.token_id, x.from_addr, x.to_addr, x.amount, x.kind, "
+            "t.symbol, t.name, t.decimals, t.kind AS tkind "
+            "FROM token_xfer x LEFT JOIN tokens t ON t.id=x.token_id "
+            "WHERE x.txid=? ORDER BY x.seq ASC", (txid,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            dec = r["decimals"] if r["decimals"] is not None else 0
+            known = r["decimals"] is not None and not (r["tkind"] == "contract" and dec == 0 and not r["symbol"])
+            out.append({
+                "token_id": r["token_id"], "symbol": r["symbol"] or "", "name": r["name"] or "",
+                "decimals": dec, "decimals_known": known,
+                "from": r["from_addr"], "to": r["to_addr"],
+                "amount": fmt_units(r["amount"], dec) if known else str(r["amount"]),
+                "amount_units": r["amount"], "kind": r["kind"],
+            })
+        return out
+
+    def _token_approval_for_tx(self, sender, info):
+        native = (info or {}).get("native") or {}
+        if native.get("module") == 1 and native.get("method") == 5 and native.get("id"):
+            tid = str(native["id"]).lower()
+            tok = self.db.execute("SELECT symbol, name, decimals, kind FROM tokens WHERE id=?", (tid,)).fetchone()
+            dec = tok["decimals"] if tok and tok["decimals"] is not None else 0
+            known = bool(tok) and self._decimals_known(tok)
+            amt_u = str(native.get("amount") or "0")
+            return {
+                "token_id": tid, "symbol": tok["symbol"] if tok else "", "name": tok["name"] if tok else "",
+                "decimals": dec, "decimals_known": known, "owner": sender,
+                "spender": native.get("spender"),
+                "amount": fmt_units(amt_u, dec) if known else amt_u,
+                "amount_units": amt_u, "expires_at": native.get("expires_at"),
+            }
+        return None
+
+    def txs(self, q):
+        """Recent transactions across the chain, with token-transfer & payout summaries."""
+        db = self.db
+        page, limit = page_args(q, 20, 100)
+        total = db.execute("SELECT COUNT(*) n FROM txs").fetchone()["n"]
+        rows = db.execute(
+            "SELECT t.*, b.ts FROM txs t LEFT JOIN blocks b ON b.height=t.height "
+            "ORDER BY t.height DESC, t.idx DESC LIMIT ? OFFSET ?",
+            (limit, page * limit),
+        ).fetchall()
+        out = []
+        for r in rows:
+            t = tx_row(r)
+            t["ts"] = r["ts"]
+            info = json.loads(r["info"] or "{}")
+            t["entry"] = info.get("entry")
+            xfers = self._token_transfers_for_tx(r["txid"])
+            t["token_transfers"] = xfers[:3]
+            t["token_transfer_count"] = len(xfers)
+            t["pool_payout"] = r["to_addr"] in POOL_CONTRACTS
+            out.append(t)
+        return {"count": total, "page": page, "limit": limit,
+                "more": (page + 1) * limit < total, "txs": out}
+
+    def internal_for_tx(self, r):
+        db = self.db
+        out = {}
+        try:
+            info = json.loads(r["info"] or "{}")
+        except (TypeError, ValueError):
+            info = {}
+        events = json.loads(r["events"]) if r["events"] else []
+        if is_payout_candidate(r["action"], info.get("entry"), r["to_addr"], events):
+            out["pool_payout"] = True
+            out["pool"] = POOL_CONTRACTS.get(r["to_addr"], "Pool")
+            scanned = db.execute("SELECT ok, n FROM internal_scan WHERE txid=?", (r["txid"],)).fetchone()
+            out["internal_indexed"] = bool(scanned)
+            rows = db.execute("SELECT seq, from_addr, to_addr, amount, kind, batch_id FROM internal_xfer "
+                              "WHERE txid=? ORDER BY seq", (r["txid"],)).fetchall()
+            out["internal_transfers"] = [{
+                "index": x["seq"], "from": x["from_addr"], "to": x["to_addr"],
+                "amount": fmt_bbc(x["amount"]), "kind": x["kind"], "batch_id": x["batch_id"]} for x in rows]
+            if rows:
+                out["batch_id"] = rows[0]["batch_id"]
+            out["internal_total"] = fmt_bbc(sum(int(x["amount"]) for x in rows))
+        return out
+
+    def payouts(self, q):
+        """Recent pool payout batches (one row per distribute call)."""
+        limit = min(max(page_num(q.get("limit", ["25"])[0]) or 25, 1), 100)
+        pool = (q.get("pool", [""])[0] or "").lower()
+        db = self.db
+        args = []
+        where = ""
+        if pool:
+            where = "WHERE x.from_addr=?"
+            args.append(pool)
+        rows = db.execute(
+            "SELECT x.txid, x.height, x.idx, x.from_addr, x.batch_id, COUNT(*) n, b.ts, t.status "
+            "FROM internal_xfer x JOIN blocks b ON b.height=x.height JOIN txs t ON t.txid=x.txid "
+            + where + " GROUP BY x.txid ORDER BY x.height DESC, x.idx DESC LIMIT ?", args + [limit]).fetchall()
+        items = []
+        for x in rows:
+            total = sum(int(v[0]) for v in db.execute("SELECT amount FROM internal_xfer WHERE txid=?", (x["txid"],)))
+            items.append({"txid": x["txid"], "height": x["height"], "timestamp": x["ts"],
+                          "batch_id": x["batch_id"], "pool": POOL_CONTRACTS.get(x["from_addr"], "Pool"),
+                          "pool_contract": x["from_addr"], "recipients": x["n"],
+                          "total": fmt_bbc(total), "status": x["status"]})
+        left = db.execute("SELECT COUNT(*) n FROM txs WHERE action=3 AND json_extract(info,'$.entry')='distribute' "
+                          "AND txid NOT IN (SELECT txid FROM internal_scan)").fetchone()["n"]
+        return {"items": items, "backfill_left": left}
 
     def address(self, addr, q):
         addr = addr.lower()
@@ -1835,7 +2570,43 @@ class Api:
             "page": page,
         }
         ih = db.execute("SELECT balance FROM holders WHERE address=?", (addr,)).fetchone()
-        out["indexed_balance"] = fmt_bbc(ih["balance"]) if ih else "0"
+        base = int(ih["balance"]) if ih else 0
+        try:
+            pp = page_num(q.get("payouts", ["0"])[0])
+            got = db.execute(
+                "SELECT x.txid, x.height, x.seq, x.from_addr, x.amount, x.batch_id, b.ts FROM internal_xfer x "
+                "JOIN blocks b ON b.height=x.height WHERE x.to_addr=? "
+                "ORDER BY x.height DESC, x.idx DESC, x.seq LIMIT 26 OFFSET ?", (addr, pp * 25)).fetchall()
+            sent = db.execute(
+                "SELECT x.txid, x.height, x.from_addr, x.batch_id, COUNT(*) n, SUM(CAST(0 AS INTEGER)) z, b.ts "
+                "FROM internal_xfer x JOIN blocks b ON b.height=x.height WHERE x.from_addr=? "
+                "GROUP BY x.txid ORDER BY x.height DESC, x.idx DESC LIMIT 26 OFFSET ?", (addr, pp * 25)).fetchall()
+            in_sum = sum(int(v[0]) for v in db.execute("SELECT amount FROM internal_xfer WHERE to_addr=?", (addr,)))
+            out_sum = sum(int(v[0]) for v in db.execute("SELECT amount FROM internal_xfer WHERE from_addr=?", (addr,)))
+            in_n = db.execute("SELECT COUNT(*) n FROM internal_xfer WHERE to_addr=?", (addr,)).fetchone()["n"]
+            out["internal_received_total"] = fmt_bbc(in_sum)
+            out["internal_received_count"] = in_n
+            out["internal_sent_total"] = fmt_bbc(out_sum)
+            out["indexed_balance_top_level"] = fmt_bbc(base)
+            out["indexed_balance"] = fmt_bbc(base + in_sum - out_sum)
+            out["payouts_received"] = [{
+                "txid": x["txid"], "height": x["height"], "timestamp": x["ts"], "index": x["seq"],
+                "from": x["from_addr"], "pool": POOL_CONTRACTS.get(x["from_addr"], "Pool"),
+                "batch_id": x["batch_id"], "amount": fmt_bbc(x["amount"])} for x in got[:25]]
+            out["more_payouts_received"] = len(got) > 25
+            batches = []
+            for x in sent[:25]:
+                tot = sum(int(v[0]) for v in db.execute("SELECT amount FROM internal_xfer WHERE txid=?", (x["txid"],)))
+                batches.append({"txid": x["txid"], "height": x["height"], "timestamp": x["ts"],
+                                "batch_id": x["batch_id"], "recipients": x["n"], "total": fmt_bbc(tot)})
+            out["payout_batches_sent"] = batches
+            out["more_payout_batches_sent"] = len(sent) > 25
+            out["payout_page"] = pp
+            out["internal_backfill_left"] = db.execute(
+                "SELECT COUNT(*) n FROM txs WHERE action=3 AND json_extract(info,'$.entry')='distribute' "
+                "AND txid NOT IN (SELECT txid FROM internal_scan)").fetchone()["n"]
+        except sqlite3.Error:
+            out["indexed_balance"] = fmt_bbc(base)
         out["indexed_holder_count"] = db.execute("SELECT COUNT(*) n FROM holders").fetchone()["n"]
         real = self._real_ready(db)
         table = "real_balance" if real else "holders"
@@ -1851,10 +2622,27 @@ class Api:
             out.update(holder_rank=rank, holder_count=count, share=int(h["balance"]) / held)
         else:
             out.update(holder_rank=None, holder_count=count, share=0)
-        out["token_holdings"] = [self._token_hold_row(r) for r in db.execute(
+        out["label_info"] = KNOWN_ADDRESSES.get(addr)
+        out["token_transfer_count"] = db.execute(
+            "SELECT COUNT(*) n FROM token_xfer WHERE from_addr=? OR to_addr=?", (addr, addr)
+        ).fetchone()["n"]
+        real_toks = {r["token_id"]: r for r in db.execute(
+            "SELECT b.token_id, b.balance, t.symbol, t.name, t.decimals, t.kind FROM real_token_bal b "
+            "JOIN tokens t ON t.id=b.token_id WHERE b.address=? AND b.balance != '0'",
+            (addr,),
+        ).fetchall()}
+        idx_toks = db.execute(
             "SELECT b.token_id, b.balance, t.symbol, t.name, t.decimals, t.kind FROM token_bal b "
             "JOIN tokens t ON t.id=b.token_id WHERE b.address=? ORDER BY t.kind, t.id LIMIT 50",
-            (addr,))]
+            (addr,),
+        ).fetchall()
+        merged = dict(real_toks)
+        for r in idx_toks:
+            # Always keep LP/contract tokens from indexed token_bal; use real_token_bal when available for native tokens
+            if r["token_id"] not in merged and (r["kind"] != "native" or not real_toks):
+                merged[r["token_id"]] = r
+        out["token_holdings"] = [self._token_hold_row(r) for r in sorted(merged.values(), key=lambda x: (x["kind"], x["token_id"]))[:50]]
+        out["token_balance_source"] = "node bbc_getTokenBalances + indexed LP" if real_toks else "indexed"
         out["nft_holdings"] = [self._nft_hold_row(r) for r in db.execute(
             "SELECT h.collection, h.item_id, h.amount, c.name, i.owner FROM nft_hold h "
             "LEFT JOIN collections c ON c.id=h.collection "
@@ -1862,6 +2650,40 @@ class Api:
             "WHERE h.address=? ORDER BY h.collection, CAST(h.item_id AS INTEGER) LIMIT 50",
             (addr,))]
         return out
+
+    def address_token_transfers(self, addr, q):
+        addr = addr.lower()
+        if not looks_like_address(addr):
+            return None
+        db = self.db
+        page, limit = page_args(q, 25, 100)
+        total = db.execute(
+            "SELECT COUNT(*) n FROM token_xfer WHERE from_addr=? OR to_addr=?", (addr, addr)
+        ).fetchone()["n"]
+        rows = db.execute(
+            "SELECT x.*, t.symbol, t.name, t.decimals, t.kind AS tkind, b.ts "
+            "FROM token_xfer x LEFT JOIN tokens t ON t.id=x.token_id "
+            "LEFT JOIN blocks b ON b.height=x.height "
+            "WHERE x.from_addr=? OR x.to_addr=? "
+            "ORDER BY x.height DESC, x.idx DESC, x.seq DESC LIMIT ? OFFSET ?",
+            (addr, addr, limit, page * limit),
+        ).fetchall()
+        out = []
+        for r in rows:
+            dec = r["decimals"] if r["decimals"] is not None else 0
+            known = r["decimals"] is not None and not (r["tkind"] == "contract" and dec == 0 and not r["symbol"])
+            frm, to = r["from_addr"], r["to_addr"]
+            direction = "self" if frm == addr and to == addr else ("out" if frm == addr else "in")
+            out.append({
+                "txid": r["txid"], "height": r["height"], "ts": r["ts"],
+                "token_id": r["token_id"], "symbol": r["symbol"] or "", "name": r["name"] or "",
+                "decimals": dec, "decimals_known": known,
+                "from": frm, "to": to,
+                "amount": fmt_units(r["amount"], dec) if known else str(r["amount"]),
+                "amount_units": r["amount"], "kind": r["kind"], "direction": direction,
+            })
+        return {"address": addr, "count": total, "page": page, "limit": limit,
+                "more": (page + 1) * limit < total, "transfers": out}
 
     def _supply_units(self):
         return sum(int(r[0]) for r in self.db.execute("SELECT subsidy FROM blocks")) or 0
@@ -1935,18 +2757,62 @@ class Api:
         total = db.execute("SELECT COUNT(*) n FROM (" + sql + ")", args).fetchone()["n"]
         rows = db.execute(sql + " ORDER BY created_height DESC, id LIMIT ? OFFSET ?",
                           args + [limit, page * limit]).fetchall()
+        try:
+            backfill_left = db.execute(
+                "SELECT COUNT(*) n FROM txs WHERE action IN (2, 3) AND events IS NOT NULL "
+                "AND length(events) > 2 AND txid NOT IN (SELECT txid FROM token_event_scan)"
+            ).fetchone()["n"]
+        except sqlite3.Error:
+            backfill_left = 0
         return {"count": total, "page": page, "limit": limit, "more": (page + 1) * limit < total,
-                "tokens": [self._token_pub(r) for r in rows]}
+                "backfill_left": backfill_left, "tokens": [self._token_pub(r) for r in rows]}
 
     def _token_pub(self, r):
-        return {"id": r["id"], "kind": r["kind"], "symbol": r["symbol"], "name": r["name"],
-                "decimals": r["decimals"], "creator": r["creator"],
-                "total_supply": fmt_units(r["total_supply"], r["decimals"]),
-                "total_supply_units": r["total_supply"],
-                "max_supply": fmt_units(r["max_supply"], r["decimals"]) if r["max_supply"] not in (None, "0") else r["max_supply"],
-                "max_supply_units": r["max_supply"], "flags": r["flags"],
-                "holders": r["holders"], "created_height": r["created_height"],
-                "created_txid": r["created_txid"]}
+        db = self.db
+        tid = r["id"]
+        dec = r["decimals"] if r["decimals"] is not None else 0
+        known = self._decimals_known(r)
+        xfer_count = db.execute("SELECT COUNT(*) n FROM token_xfer WHERE token_id=?", (tid,)).fetchone()["n"]
+        real_cnt = db.execute(
+            "SELECT COUNT(*) n FROM real_token_bal WHERE token_id=? AND balance != '0'", (tid,)
+        ).fetchone()["n"]
+        idx_cnt = db.execute("SELECT COUNT(*) n FROM token_bal WHERE token_id=?", (tid,)).fetchone()["n"]
+        holders = real_cnt if (r["kind"] == "native" and real_cnt >= idx_cnt and real_cnt > 0) else (idx_cnt or r["holders"])
+        # Protocol invariant (bbc-runtime native/tokens.rs): total_supply = sum(mints) - sum(burns) <= max_supply.
+        # Derive directly from token_xfer mint/burn records so historical clamped token_bal drift cannot inflate supply.
+        mints = sum(int(x[0]) for x in db.execute(
+            "SELECT amount FROM token_xfer WHERE token_id=? AND (from_addr IS NULL OR from_addr='') "
+            "AND to_addr IS NOT NULL AND to_addr != ''", (tid,)))
+        burns = sum(int(x[0]) for x in db.execute(
+            "SELECT amount FROM token_xfer WHERE token_id=? AND from_addr IS NOT NULL AND from_addr != '' "
+            "AND (to_addr IS NULL OR to_addr='')", (tid,)))
+        if mints > 0 or burns > 0:
+            supply_units = str(max(0, mints - burns))
+        else:
+            supply_units = str(r["total_supply"] or "0")
+        max_u = r["max_supply"]
+        if max_u not in (None, "", "0") and int(supply_units) > int(max_u):
+            supply_units = str(max_u)
+        pair = None
+        if r["kind"] == "lp":
+            pm = db.execute("SELECT token_id, extra FROM contract_token_meta WHERE ref=? LIMIT 1",
+                            (f"pool:{tid}",)).fetchone()
+            if pm:
+                try:
+                    ex = json.loads(pm["extra"] or "{}")
+                except ValueError:
+                    ex = {}
+                pair = {"token_id": pm["token_id"], "symbol": ex.get("pair_symbol") or "",
+                        "quote": "BBC", "dex": ex.get("dex") or r["creator"]}
+        return {"id": tid, "kind": r["kind"], "symbol": r["symbol"], "name": r["name"],
+                "decimals": dec, "decimals_known": known, "creator": r["creator"],
+                "total_supply": fmt_units(supply_units, dec) if known else supply_units,
+                "total_supply_units": supply_units,
+                "max_supply": (fmt_units(max_u, dec) if known else str(max_u)) if max_u not in (None, "0") else max_u,
+                "max_supply_units": max_u, "flags": r["flags"],
+                "holders": holders, "transfer_count": xfer_count,
+                "created_height": r["created_height"], "created_txid": r["created_txid"],
+                "pair": pair}
 
     def token(self, tid):
         tid = tid.lower()
@@ -1958,35 +2824,51 @@ class Api:
         tok = self.db.execute("SELECT * FROM tokens WHERE id=?", (tid,)).fetchone()
         if not tok:
             return None
+        db = self.db
         page, limit = page_args(q, 50, 100)
-        total = self.db.execute("SELECT COUNT(*) n FROM token_bal WHERE token_id=?", (tid,)).fetchone()["n"]
-        rows = self.db.execute(
-            "SELECT address, balance FROM token_bal WHERE token_id=? "
+        real_total = db.execute(
+            "SELECT COUNT(*) n FROM real_token_bal WHERE token_id=? AND balance != '0'", (tid,)
+        ).fetchone()["n"]
+        idx_total = db.execute("SELECT COUNT(*) n FROM token_bal WHERE token_id=?", (tid,)).fetchone()["n"]
+        use_real = tok["kind"] == "native" and real_total >= idx_total and real_total > 0
+        tbl = "real_token_bal" if use_real else "token_bal"
+        where = "token_id=? AND balance != '0'" if use_real else "token_id=?"
+        total = real_total if use_real else db.execute(f"SELECT COUNT(*) n FROM {tbl} WHERE {where}", (tid,)).fetchone()["n"]
+        rows = db.execute(
+            f"SELECT address, balance FROM {tbl} WHERE {where} "
             "ORDER BY length(balance) DESC, balance DESC LIMIT ? OFFSET ?",
             (tid, limit, page * limit)).fetchall()
-        supply = sum(int(r[0]) for r in self.db.execute(
-            "SELECT balance FROM token_bal WHERE token_id=?", (tid,))) or 1
+        pub = self._token_pub(tok)
+        supply = int(pub["total_supply_units"] or 0) or sum(
+            int(r[0]) for r in db.execute(f"SELECT balance FROM {tbl} WHERE {where}", (tid,))) or 1
+        dec = tok["decimals"] if tok["decimals"] is not None else 0
+        known = self._decimals_known(tok)
         holders = [{"rank": page * limit + i + 1, "address": r["address"],
-                    "balance": fmt_units(r["balance"], tok["decimals"]),
+                    "balance": fmt_units(r["balance"], dec) if known else r["balance"],
                     "balance_units": r["balance"], "share": int(r["balance"]) / supply}
                    for i, r in enumerate(rows)]
-        return {"token": self._token_pub(tok), "count": total, "page": page, "limit": limit,
-                "more": (page + 1) * limit < total, "holders": holders}
+        return {"token": pub, "count": total, "page": page, "limit": limit,
+                "more": (page + 1) * limit < total, "holders": holders,
+                "balance_source": "node bbc_getTokenBalances" if use_real else "indexed"}
 
     def token_transfers(self, tid, q):
         tid = tid.lower()
-        if not self.db.execute("SELECT 1 FROM tokens WHERE id=?", (tid,)).fetchone():
+        tok = self.db.execute("SELECT * FROM tokens WHERE id=?", (tid,)).fetchone()
+        if not tok:
             return None
         page, limit = page_args(q, 50, 100)
         total = self.db.execute("SELECT COUNT(*) n FROM token_xfer WHERE token_id=?", (tid,)).fetchone()["n"]
         rows = self.db.execute(
-            "SELECT * FROM token_xfer WHERE token_id=? ORDER BY height DESC, idx DESC, seq DESC "
+            "SELECT x.*, b.ts FROM token_xfer x LEFT JOIN blocks b ON b.height=x.height "
+            "WHERE x.token_id=? ORDER BY x.height DESC, x.idx DESC, x.seq DESC "
             "LIMIT ? OFFSET ?", (tid, limit, page * limit)).fetchall()
-        tok = self.db.execute("SELECT decimals FROM tokens WHERE id=?", (tid,)).fetchone()
-        dec = tok["decimals"] if tok else 0
+        dec = tok["decimals"] if tok["decimals"] is not None else 0
+        known = self._decimals_known(tok)
         return {"count": total, "page": page, "limit": limit, "more": (page + 1) * limit < total,
-                "transfers": [{"txid": r["txid"], "height": r["height"], "from": r["from_addr"],
-                               "to": r["to_addr"], "amount": fmt_units(r["amount"], dec),
+                "transfers": [{"txid": r["txid"], "height": r["height"], "ts": r["ts"],
+                               "from": r["from_addr"], "to": r["to_addr"],
+                               "symbol": tok["symbol"] or "", "decimals": dec, "decimals_known": known,
+                               "amount": fmt_units(r["amount"], dec) if known else r["amount"],
                                "amount_units": r["amount"], "kind": r["kind"]} for r in rows]}
 
     def nft_list(self, q):
@@ -2095,6 +2977,8 @@ class Api:
 
     def search(self, term):
         term = term.strip().lower()
+        if not term:
+            return None
         if term.isdigit():
             return {"type": "block", "ref": term} if self.block(term) else None
         if looks_like_address(term):
@@ -2109,6 +2993,23 @@ class Api:
             return {"type": "tx", "ref": term} if self.tx(term) else None
         if self.db.execute("SELECT 1 FROM tokens WHERE id=?", (term,)).fetchone():
             return {"type": "token", "ref": term}
+        tok = self.db.execute("SELECT id FROM tokens WHERE lower(symbol)=? LIMIT 1", (term,)).fetchone()
+        if tok:
+            return {"type": "token", "ref": tok["id"]}
+        tok = self.db.execute(
+            "SELECT id FROM tokens WHERE lower(symbol) LIKE ? OR lower(name) LIKE ? "
+            "ORDER BY length(symbol) ASC LIMIT 1", (f"%{term}%", f"%{term}%"),
+        ).fetchone()
+        if tok:
+            return {"type": "token", "ref": tok["id"]}
+        for addr, meta in KNOWN_ADDRESSES.items():
+            if term in (meta.get("label") or "").lower():
+                return {"type": "address", "ref": addr}
+        coll = self.db.execute(
+            "SELECT id FROM collections WHERE lower(name) LIKE ? LIMIT 1", (f"%{term}%",),
+        ).fetchone()
+        if coll:
+            return {"type": "nft", "ref": coll["id"]}
         return None
 
 
@@ -2139,7 +3040,9 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline';
 
 def make_handler(api, limiter, trust_proxy):
     static = {"/": ("index.html", "text/html; charset=utf-8"),
-              "/app.js": ("app.js", "application/javascript; charset=utf-8")}
+              "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+              "/bbc-coin-icon.png": ("bbc-coin-icon.png", "image/png"),
+              "/favicon.ico": ("bbc-coin-icon.png", "image/png")}
 
     class H(BaseHTTPRequestHandler):
         server_version = "bbc-explorer"
@@ -2211,10 +3114,18 @@ def make_handler(api, limiter, trust_proxy):
                 return api.block(p[1])
             if len(p) == 2 and p[0] == "tx":
                 return api.tx(p[1])
+            if p == ["labels"]:
+                return api.cached("labels", 300, api.labels)
+            if p == ["txs"]:
+                return api.txs(q)
+            if p == ["payouts"]:
+                return api.payouts(q)
             if len(p) == 2 and p[0] == "address":
                 return api.address(p[1], q)
             if len(p) == 3 and p[0] == "address" and p[2] == "tokens":
                 return api.tokens(p[1], q)
+            if len(p) == 3 and p[0] == "address" and p[2] == "token-transfers":
+                return api.address_token_transfers(p[1], q)
             if p == ["miners"]:
                 return api.cached(("miners", q.get("window", ["1000"])[0]), 10, lambda: api.miners(q))
             if p == ["holders"]:
